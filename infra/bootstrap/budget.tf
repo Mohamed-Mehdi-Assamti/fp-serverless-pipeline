@@ -6,6 +6,12 @@ resource "aws_budgets_budget" "monthly" {
   limit_unit   = "USD"
   time_unit    = "MONTHLY"
 
+  # Count real usage. By default credits are subtracted, so the alerts would stay silent until credits ran out.
+  cost_types {
+    include_credit = false
+    include_refund = false
+  }
+
   dynamic "notification" {
     for_each = [50, 80, 100]
     content {

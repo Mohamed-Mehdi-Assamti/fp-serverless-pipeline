@@ -9,7 +9,7 @@ Creates, once, from your laptop:
 | `fp-gha-plan` role | Read-only, no access to app data; assumable only by pull-request jobs of your repo |
 | `fp-gha-apply-<env>` roles | One per environment, scoped to `fp-*-<env>` resources; assumable only from that GitHub environment |
 | `fp-workload-boundary` policy | Every role CI creates must carry it, so CI cannot create an admin role |
-| `fp-monthly` budget | Email at 50 % / 80 % / 100 % actual and 100 % forecast |
+| `fp-monthly` budget | Email at 50 % / 80 % / 100 % actual and 100 % forecast, counted before credits |
 
 ## Run it
 
@@ -17,7 +17,7 @@ Create the GitHub repo first: the trust policies need its numeric id (GitHub put
 OIDC subject of every repo created after 2026-07-15).
 
 Needs an AWS profile on your laptop with admin rights **for this one-time step only**
-(e.g. IAM Identity Center / `aws sso login`; avoid creating access keys).
+(`aws login` signs in through the browser; never create access keys).
 
 ```bash
 cd infra/bootstrap
@@ -33,4 +33,5 @@ Then:
 2. In GitHub: repo variable `AWS_PLAN_ROLE_ARN`, environment `dev` with variable `AWS_APPLY_ROLE_ARN`
    from the `apply_role_arns` output
    (add yourself as required reviewer on that environment).
-3. Back up `terraform.tfstate` from this folder somewhere private. It is git-ignored.
+3. Back up `terraform.tfstate` from this folder after every apply. It is git-ignored:
+   `aws s3 cp terraform.tfstate s3://<state_bucket>/bootstrap/terraform.tfstate`

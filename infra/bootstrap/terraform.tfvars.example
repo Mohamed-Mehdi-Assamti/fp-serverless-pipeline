@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+github_owner     = "your-github-username"
+github_repo      = "fp-serverless-pipeline"
+budget_email     = "you@example.com"
+region           = "eu-west-3"
+budget_limit_usd = 5

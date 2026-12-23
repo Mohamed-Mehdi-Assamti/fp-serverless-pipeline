@@ -1,0 +1,14 @@
+# infra/modules
+
+One folder per module, added at the milestone that needs it (SPEC section 7).
+Every module that creates an IAM role takes `permissions_boundary_arn` and sets it on the role.
+Every module that creates a log group takes `log_retention_days` (SPEC C-2).
+
+| Module | Milestone | Creates |
+|---|---|---|
+| `storage` | M1 | upload bucket (public access block, encryption, `incoming/` 7-day expiry) |
+| `api` | M1/M3 | `fp-api` Lambda (presigned POST + read), its role and log group |
+| `queue` | M2 | `fp-jobs` + DLQ (maxReceiveCount 3), queue policy for S3 notifications |
+| `worker` | M2 | `fp-worker` Lambda, event source mapping, role, log group |
+| `results` | M2 | `fp-results` DynamoDB table (on-demand) |
+| `alerts` | M3 | DLQ alarm (> 0), SNS email topic |

@@ -1,0 +1,17 @@
+[project]
+name = "fp"
+version = "0.1.0"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+pythonpath = ["app/src"]
+testpaths = ["app/tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["app/src", "app/tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S101"]  # asserts are fine in tests

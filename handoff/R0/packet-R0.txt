@@ -1,0 +1,131 @@
+ROLE: You are the Critic in an Author/Critic review. Review ONLY the material below against the SPEC excerpt. This is trial round R0 (a dummy change).
+OUTPUT FORMAT: one block per finding, exactly:
+ID: R0-NN | Severity: critical/high/medium/low | File: path:line
+Claim: ...
+Violates: SPEC section/row or AC id (or 'none - best practice')
+Verify: a command or test that proves it
+Fix: ...
+Then answer the open questions. Also flag any scanner finding you think should be suppressed for this project, with the reason.
+
+=== SPEC EXCERPT (verbatim) ===
+## 3. IAM matrix (excerpt)
+| # | Principal | Allowed actions | Resources |
+|---|-----------|-----------------|-----------|
+| 2 | Lambda role fp-worker-dev | s3:GetObject | arn:aws:s3:::fp-uploads-dev/* |
+| 3 | Lambda role fp-worker-dev | dynamodb:PutItem, dynamodb:GetItem | arn of table fp-results-dev only |
+| 4 | Lambda role fp-worker-dev | logs:CreateLogStream, logs:PutLogEvents | arn of log group /aws/lambda/fp-worker-dev only |
+
+## 5. Constraints (excerpt)
+- C-1: No NAT Gateway. Lambda runs outside a VPC unless a later milestone requires it.
+- C-2: Every CloudWatch Log Group sets retention_in_days between 7 and 14. Never infinite.
+- C-3: Uploads only via presigned S3 URLs with file-size and content-type caps.
+- C-4: CloudWatch alarm when DLQ ApproximateNumberOfMessagesVisible > 0; redrive runbook in docs/runbooks/dlq.md.
+
+## 6. Acceptance criteria (excerpt)
+- AC-2: Worker role passes IAM Access Analyzer validate-policy with zero findings.
+- AC-3: Upload bucket blocks all public access and has default encryption.
+
+=== GIT DIFF (raw: git diff master...feature/upload-worker) ===
+diff --git a/infra/modules/worker/main.tf b/infra/modules/worker/main.tf
+new file mode 100644
+index 0000000..5b3a5e8
+--- /dev/null
++++ b/infra/modules/worker/main.tf
+@@ -0,0 +1,44 @@
++resource "aws_s3_bucket" "uploads" {
++  bucket = "fp-uploads-dev"
++}
++
++resource "aws_iam_role" "worker" {
++  name = "fp-worker-dev"
++  assume_role_policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Effect    = "Allow"
++      Principal = { Service = "lambda.amazonaws.com" }
++      Action    = "sts:AssumeRole"
++    }]
++  })
++}
++
++resource "aws_iam_role_policy" "worker" {
++  name = "fp-worker-dev"
++  role = aws_iam_role.worker.id
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [
++      {
++        Effect   = "Allow"
++        Action   = ["s3:GetObject"]
++        Resource = "${aws_s3_bucket.uploads.arn}/*"
++      },
++      {
++        Effect   = "Allow"
++        Action   = ["dynamodb:*"]
++        Resource = "*"
++      },
++      {
++        Effect   = "Allow"
++        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
++        Resource = "*"
++      }
++    ]
++  })
++}
++
++resource "aws_cloudwatch_log_group" "worker" {
++  name = "/aws/lambda/fp-worker-dev"
++}
+
+=== TERRAFORM PLAN ===
+Not available in R0: no Terraform binary or AWS account in the trial environment.
+
+=== SCANNER OUTPUT (raw: checkov -d infra --compact --quiet) ===
+terraform scan results:
+
+Passed checks: 15, Failed checks: 13, Skipped checks: 0
+
+Check: CKV_AWS_290: "Ensure IAM policies does not allow write access without constraints"
+	FAILED for resource: aws_iam_role_policy.worker
+	File: /modules/worker/main.tf:17-40
+Check: CKV_AWS_289: "Ensure IAM policies does not allow permissions management / resource exposure without constraints"
+	FAILED for resource: aws_iam_role_policy.worker
+	File: /modules/worker/main.tf:17-40
+Check: CKV_AWS_355: "Ensure no IAM policies documents allow "*" as a statement's resource for restrictable actions"
+	FAILED for resource: aws_iam_role_policy.worker
+	File: /modules/worker/main.tf:17-40
+Check: CKV_AWS_66: "Ensure that CloudWatch Log Group specifies retention days"
+	FAILED for resource: aws_cloudwatch_log_group.worker
+	File: /modules/worker/main.tf:42-44
+Check: CKV_AWS_158: "Ensure that CloudWatch Log Group is encrypted by KMS"
+	FAILED for resource: aws_cloudwatch_log_group.worker
+	File: /modules/worker/main.tf:42-44
+Check: CKV_AWS_338: "Ensure CloudWatch log groups retains logs for at least 1 year"
+	FAILED for resource: aws_cloudwatch_log_group.worker
+	File: /modules/worker/main.tf:42-44
+Check: CKV2_AWS_6: "Ensure that S3 bucket has a Public Access block"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+Check: CKV2_AWS_62: "Ensure S3 buckets should have event notifications enabled"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+Check: CKV_AWS_18: "Ensure the S3 bucket has access logging enabled"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+Check: CKV2_AWS_61: "Ensure that an S3 bucket has a lifecycle configuration"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+Check: CKV_AWS_144: "Ensure that S3 bucket has cross-region replication enabled"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+Check: CKV_AWS_21: "Ensure all data stored in the S3 bucket have versioning enabled"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+Check: CKV_AWS_145: "Ensure that S3 buckets are encrypted with KMS by default"
+	FAILED for resource: aws_s3_bucket.uploads
+	File: /modules/worker/main.tf:1-3
+
+
+=== OPEN QUESTIONS ===
+1. Which checkov failures are out of scope for a dev-tier portfolio project?
+2. Is the DynamoDB statement acceptable before the results table exists?

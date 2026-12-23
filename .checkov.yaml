@@ -1,0 +1,14 @@
+# Checkov config. Each skip needs a reason and an owner decision (R0 proposals, pending owner approval).
+directory:
+  - infra
+framework:
+  - terraform
+compact: true
+quiet: true
+skip-check:
+  - CKV_AWS_338   # log retention >= 1 year: conflicts with SPEC C-2 (7-14 days)
+  - CKV_AWS_144   # S3 cross-region replication: single-region portfolio project
+  - CKV_AWS_18    # S3 access logging: needs a second bucket, out of scope for dev
+  - CKV_AWS_158   # CloudWatch Logs KMS: KMS key cost/complexity not required by SPEC
+  - CKV_AWS_145   # S3 KMS: SPEC AC-3 satisfied with SSE-S3 (AES256)
+  - CKV2_AWS_62   # S3 event notifications: state bucket needs none; upload bucket sets them in M1

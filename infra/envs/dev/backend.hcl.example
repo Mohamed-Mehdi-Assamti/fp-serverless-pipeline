@@ -1,0 +1,5 @@
+bucket       = "fp-tfstate-<account-id>"   # terraform -chdir=infra/bootstrap output state_bucket
+key          = "envs/dev/terraform.tfstate"
+region       = "eu-west-3"
+encrypt      = true
+use_lockfile = true                         # S3 native locking (SPEC C-6)

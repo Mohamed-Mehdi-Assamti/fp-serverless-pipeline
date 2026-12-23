@@ -1,0 +1,126 @@
+# CI gates = the final judge (SPEC AC-1). A PR cannot merge unless every job passes.
+# Action major versions: bump to the latest when you create the repo.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+    TF_VERSION: "1.17.3"   # any >= 1.10 (S3 native locking); pin what you have locally
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: terraform fmt
+        run: terraform fmt -check -recursive infra
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        run: |
+          tflint --init
+          tflint --chdir=infra/bootstrap
+          tflint --chdir=infra/envs/dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - run: ruff check . && ruff format --check .
+
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: terraform validate (no backend, no credentials)
+        run: |
+          for d in infra/bootstrap infra/envs/dev; do
+            terraform -chdir=$d init -backend=false -input=false
+            terraform -chdir=$d validate
+          done
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install checkov
+      - name: checkov (config in .checkov.yaml)
+        run: checkov --config-file .checkov.yaml
+      - name: gitleaks (secrets)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  plan:
+    # Runs only on PRs and only after bootstrap (M0) has set the repo variable.
+    if: github.event_name == 'pull_request' && vars.AWS_PLAN_ROLE_ARN != ''
+    needs: [lint, validate, security, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write        # OIDC token for AWS
+      pull-requests: write   # post the plan as a PR comment (SPEC AC-8)
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-west-3' }}
+      - name: write backend.hcl
+        run: |
+          cat > infra/envs/dev/backend.hcl <<HCL
+          bucket       = "${{ vars.TF_STATE_BUCKET }}"
+          key          = "envs/dev/terraform.tfstate"
+          region       = "${{ vars.AWS_REGION || 'eu-west-3' }}"
+          encrypt      = true
+          use_lockfile = true
+          HCL
+      - name: terraform plan
+        working-directory: infra/envs/dev
+        run: |
+          terraform init -input=false -backend-config=backend.hcl
+          terraform plan -input=false -no-color -lock-timeout=60s -out=tf.plan
+          terraform show -no-color tf.plan > plan.txt
+      - name: comment plan on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('infra/envs/dev/plan.txt', 'utf8');
+            const body = '### terraform plan (dev)\n```\n' + plan.slice(0, 60000) + '\n```';
+            await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+
+  # apply job is added at M1 with `environment: dev` (manual approval) and AWS_APPLY_ROLE_ARN.

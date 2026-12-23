@@ -1,0 +1,5 @@
+# Checkov is installed separately (pipx) because its pinned dependencies conflict with this file.
+pytest>=8
+ruff>=0.6
+moto[s3,sqs,dynamodb]>=5
+boto3>=1.35

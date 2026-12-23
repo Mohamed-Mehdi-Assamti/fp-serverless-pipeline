@@ -1,0 +1,18 @@
+# TURN
+
+| Field | Value |
+|---|---|
+| Milestone | M0 — bootstrap |
+| Round | R1 (next) |
+| Author | Claude |
+| Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
+| Status | waiting for owner: complete SPEC section 0 pre-flight, then run infra/bootstrap |
+| Last round | R0 — trial on dummy diff, see handoff/R0/ |
+
+## Round procedure
+1. Owner updates SPEC.md / this file.
+2. Author implements on a branch, runs `make check` (and `make plan` once M0 is applied).
+3. Author writes bare questions to `handoff/questions.txt`, runs `make packet R=Rn S="<sections>"`.
+4. Packet goes to a **fresh** Gemini chat, unedited. Reply saved verbatim to `handoff/Rn/review-Rn.md`.
+5. Author fills the "Author response" table: fix + regression test, or rebuttal with evidence. One exchange per round.
+6. CI green → owner decides open items, merges, records decisions as an ADR.

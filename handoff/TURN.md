@@ -6,7 +6,7 @@
 | Round | R1 done, decisions recorded |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | owner: run `make check`, commit. Then GitHub repo, AWS account, bootstrap |
+| Status | GitHub repo is public, CI runs on every push. Next: AWS account, then apply infra/bootstrap |
 | Last round | R1 — infra/bootstrap, 14 findings, see handoff/R1/review-R1.md |
 
 ## Round procedure

@@ -6,12 +6,15 @@ Creates, once, from your laptop:
 |---|---|
 | `fp-tfstate-<account>` S3 bucket | Remote state for `infra/envs/*`: versioned, encrypted, public access blocked, TLS-only, S3 native locking (SPEC C-6) |
 | GitHub OIDC identity provider | CI gets short-lived credentials, no stored keys (SPEC C-5) |
-| `fp-gha-plan` role | Read-only; assumable only by pull-request jobs of your repo |
-| `fp-gha-apply` role | Scoped to `fp-*` resources; assumable only from the GitHub `dev` environment |
+| `fp-gha-plan` role | Read-only, no access to app data; assumable only by pull-request jobs of your repo |
+| `fp-gha-apply-<env>` roles | One per environment, scoped to `fp-*-<env>` resources; assumable only from that GitHub environment |
 | `fp-workload-boundary` policy | Every role CI creates must carry it, so CI cannot create an admin role |
-| `fp-monthly` budget | Email at 50 % / 100 % actual and 100 % forecast |
+| `fp-monthly` budget | Email at 50 % / 80 % / 100 % actual and 100 % forecast |
 
 ## Run it
+
+Create the GitHub repo first: the trust policies need its numeric id (GitHub puts immutable ids in the
+OIDC subject of every repo created after 2026-07-15).
 
 Needs an AWS profile on your laptop with admin rights **for this one-time step only**
 (e.g. IAM Identity Center / `aws sso login`; avoid creating access keys).
@@ -28,5 +31,6 @@ terraform output
 Then:
 1. Write `infra/envs/dev/backend.hcl` from `backend.hcl.example` using the `state_bucket` output.
 2. In GitHub: repo variable `AWS_PLAN_ROLE_ARN`, environment `dev` with variable `AWS_APPLY_ROLE_ARN`
+   from the `apply_role_arns` output
    (add yourself as required reviewer on that environment).
 3. Back up `terraform.tfstate` from this folder somewhere private. It is git-ignored.

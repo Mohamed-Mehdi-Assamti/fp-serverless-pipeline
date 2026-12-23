@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Milestone | M0 — bootstrap |
-| Round | R1 (next) |
+| Round | R1 done, decisions recorded |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | waiting for owner: complete SPEC section 0 pre-flight, then run infra/bootstrap |
-| Last round | R0 — trial on dummy diff, see handoff/R0/ |
+| Status | owner: run `make check`, commit. Then GitHub repo, AWS account, bootstrap |
+| Last round | R1 — infra/bootstrap, 14 findings, see handoff/R1/review-R1.md |
 
 ## Round procedure
 1. Owner updates SPEC.md / this file.

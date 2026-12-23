@@ -3,7 +3,7 @@
 > Single source of truth. **Only the project owner edits this file.** Models propose changes in
 > `handoff/`; the owner accepts them here. Section numbers are stable: packets quote them by number.
 
-Status: DRAFT v0.1 · Owner: Mohamed Mehdi · Last edited: 2026-12-19
+Status: DRAFT v0.1 · Owner: Mohamed Mehdi · Last edited: 2026-12-23
 
 ---
 
@@ -60,9 +60,9 @@ A permission that is not in this table is a finding.
 | 5 | Lambda role `fp-worker-<env>` | sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility | queue `fp-jobs-<env>` only |
 | 6 | Lambda role `fp-api-<env>` | dynamodb:GetItem | table `fp-results-<env>` only |
 | 7 | S3 bucket notification | sqs:SendMessage (queue policy, condition aws:SourceArn = upload bucket) | queue `fp-jobs-<env>` |
-| 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess + state object read + lock-file write | state bucket; trust: `repo:<owner>/<repo>:pull_request` |
-| 9 | GitHub OIDC role `fp-gha-apply` | create/update/delete of `fp-*` resources (see `infra/bootstrap/iam_apply.tf`) | `fp-*` only; trust: `repo:<owner>/<repo>:environment:<env>` |
-| 10 | Any role created by `fp-gha-apply` | must carry permissions boundary `fp-workload-boundary` | enforced by IAM condition |
+| 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
+| 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`) | `fp-*-<env>` only; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
+| 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
 
 ## 4. Cost ceiling
 
@@ -111,6 +111,6 @@ A permission that is not in this table is a finding.
 
 ## 8. Open questions
 
-- Q-1 Region: `eu-west-3` (Paris) or `eu-west-1` (Ireland)? Decide on latency + Free plan service list.
+- Q-1 Region: decided 2026-12-23, `eu-west-3` (Paris).
 - Q-2 API Gateway HTTP API vs Lambda Function URL for M1? (Affects apply-role permissions — not granted yet.)
 - Q-3 Processing step for M2: checksum + metadata only, or thumbnails for images?

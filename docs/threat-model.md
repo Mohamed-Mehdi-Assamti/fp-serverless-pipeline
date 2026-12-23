@@ -8,7 +8,7 @@ Owner fills this in during M1; the Critic attacks it for missing threats each mi
 | T2 | Presigned POST | Elevation: key outside `incoming/` | policy `starts-with $key incoming/`; worker re-checks (`fp.limits`) | unit test `bad_key` |
 | T3 | S3 -> SQS | Spoofing: other source sends to queue | queue policy with `aws:SourceArn` = upload bucket (IAM row 7) | Access Analyzer |
 | T4 | Worker | DoS: poison message loops | maxReceiveCount 3 -> DLQ, alarm (C-4) | AC-6 |
-| T5 | CI | Elevation: CI creates admin role | permissions boundary + deny on CI roles (IAM rows 9-10) | Access Analyzer, review |
+| T5 | CI | Elevation: CI creates admin role | permissions boundary + deny on CI roles (IAM rows 9-10) | `infra/bootstrap/tests/iam.tftest.hcl`, Access Analyzer |
 | T6 | Repo | Information disclosure: leaked keys | OIDC only (C-5), gitleaks in CI | CI security job |
 | T7 | Billing | DoS-by-cost: upload flood | size cap, 7-day expiry (C-7), budget alerts | budget email test |
 | T8 | ... | ... | ... | ... |

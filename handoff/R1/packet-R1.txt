@@ -1,0 +1,424 @@
+ROLE: You are the Critic in an Author/Critic review. Review ONLY the material below against the SPEC excerpt. This is round R1.
+Focus: security, IAM least privilege (against the SPEC IAM matrix), cost, failure modes and edge cases, missing tests.
+OUTPUT FORMAT: one block per finding, exactly:
+ID: R1-NN | Severity: critical/high/medium/low | File: path:line
+Claim: ...
+Violates: SPEC section/row, constraint or AC id (or 'none - best practice')
+Verify: a command or test that proves it
+Fix: ...
+Then answer the open questions. Flag any scanner finding you think should be suppressed, with the reason.
+A finding without a Verify step is advisory only. Do not write code beyond the Fix line.
+
+=== SPEC EXCERPT (verbatim) ===
+## 3. IAM matrix
+
+Every row is one principal → actions → exact resources. The Critic checks code against this table.
+A permission that is not in this table is a finding.
+
+| # | Principal | Allowed actions | Resources |
+|---|-----------|-----------------|-----------|
+| 1 | Lambda role `fp-api-<env>` | s3:PutObject (presign only) | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 2 | Lambda role `fp-worker-<env>` | s3:GetObject | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 3 | Lambda role `fp-worker-<env>` | dynamodb:PutItem, dynamodb:GetItem | table `fp-results-<env>` only |
+| 4 | Lambda roles `fp-*-<env>` | logs:CreateLogStream, logs:PutLogEvents | own log group `/aws/lambda/<function>` only |
+| 5 | Lambda role `fp-worker-<env>` | sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility | queue `fp-jobs-<env>` only |
+| 6 | Lambda role `fp-api-<env>` | dynamodb:GetItem | table `fp-results-<env>` only |
+| 7 | S3 bucket notification | sqs:SendMessage (queue policy, condition aws:SourceArn = upload bucket) | queue `fp-jobs-<env>` |
+| 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess + state object read + lock-file write | state bucket; trust: `repo:<owner>/<repo>:pull_request` |
+| 9 | GitHub OIDC role `fp-gha-apply` | create/update/delete of `fp-*` resources (see `infra/bootstrap/iam_apply.tf`) | `fp-*` only; trust: `repo:<owner>/<repo>:environment:<env>` |
+| 10 | Any role created by `fp-gha-apply` | must carry permissions boundary `fp-workload-boundary` | enforced by IAM condition |
+
+## 5. Constraints
+
+- **C-1** No NAT Gateway. Lambda runs outside a VPC unless a later milestone requires it (needs an ADR).
+- **C-2** Every CloudWatch Log Group sets `retention_in_days` between 7 and 14. Never infinite.
+- **C-3** Uploads only via presigned S3 **POST** (not PUT: only a POST policy can enforce a size range),
+  with a file-size cap (`content-length-range`, default 10 MB)
+  and a content-type allowlist (default: `image/png`, `image/jpeg`, `application/pdf`, `text/csv`).
+- **C-4** CloudWatch alarm when DLQ `ApproximateNumberOfMessagesVisible > 0`, notifying SNS email;
+  inspection/redrive runbook at `docs/runbooks/dlq.md`.
+- **C-5** No long-lived AWS access keys anywhere (repo, CI secrets, laptop profiles for CI). CI uses OIDC.
+- **C-6** Terraform remote state in an encrypted, versioned S3 bucket with state locking
+  (S3 native lock file, `use_lockfile = true`). Bootstrap state stays local and git-ignored.
+- **C-7** Upload bucket: all public access blocked, default encryption on, objects under `incoming/`
+  expire after 7 days in dev.
+- **C-8** Everything is reproducible: `terraform destroy` then `terraform apply` restores a working env.
+
+=== CODE (raw, new files; variables, outputs, provider and README omitted) ===
+--- infra/bootstrap/iam_apply.tf
+# Permissions for the CI apply role, scoped to fp-* resources (SPEC section 3 rows 9-10).
+# Start narrow; widen only through a SPEC change + Critic review.
+# API Gateway permissions are deliberately absent until SPEC Q-2 is decided.
+
+locals {
+  p    = var.project
+  acct = local.account_id
+}
+
+# ---------- permissions boundary every workload role must carry ----------
+resource "aws_iam_policy" "workload_boundary" {
+  name        = "${local.p}-workload-boundary"
+  description = "Ceiling for any role the apply role creates. Prevents privilege escalation."
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "WorkloadDataPlane"
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject", "s3:PutObject",
+          "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes",
+          "sqs:ChangeMessageVisibility", "sqs:SendMessage",
+          "dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query",
+          "logs:CreateLogStream", "logs:PutLogEvents",
+          "sns:Publish"
+        ]
+        Resource = [
+          # The trailing "-*" after the account id keeps the state bucket (fp-tfstate-<acct>) out of reach.
+          "arn:aws:s3:::${local.p}-*-${local.acct}-*/*",
+          "arn:aws:sqs:*:${local.acct}:${local.p}-*",
+          "arn:aws:dynamodb:*:${local.acct}:table/${local.p}-*",
+          "arn:aws:logs:*:${local.acct}:log-group:/aws/lambda/${local.p}-*:*",
+          "arn:aws:sns:*:${local.acct}:${local.p}-*"
+        ]
+      },
+      {
+        Sid      = "XRayTracing"
+        Effect   = "Allow"
+        Action   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+        Resource = "*"
+      }
+    ]
+  })
+}
+
+data "aws_iam_policy_document" "apply" {
+  statement {
+    sid       = "S3ProjectBuckets"
+    actions   = ["s3:*"]
+    resources = ["arn:aws:s3:::${local.p}-*-${local.acct}-*", "arn:aws:s3:::${local.p}-*-${local.acct}-*/*"]
+  }
+
+  statement {
+    sid       = "StateBucket"
+    actions   = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    resources = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"]
+  }
+
+  statement {
+    sid     = "ProjectServices"
+    actions = ["lambda:*", "sqs:*", "dynamodb:*", "sns:*"]
+    resources = [
+      "arn:aws:lambda:*:${local.acct}:function:${local.p}-*",
+      "arn:aws:lambda:*:${local.acct}:event-source-mapping:*",
+      "arn:aws:sqs:*:${local.acct}:${local.p}-*",
+      "arn:aws:dynamodb:*:${local.acct}:table/${local.p}-*",
+      "arn:aws:sns:*:${local.acct}:${local.p}-*"
+    ]
+  }
+
+  statement {
+    sid     = "ProjectLogGroups"
+    actions = ["logs:*"]
+    resources = [
+      "arn:aws:logs:*:${local.acct}:log-group:/aws/lambda/${local.p}-*",
+      "arn:aws:logs:*:${local.acct}:log-group:/aws/lambda/${local.p}-*:*"
+    ]
+  }
+
+  statement {
+    sid       = "ProjectAlarms"
+    actions   = ["cloudwatch:PutMetricAlarm", "cloudwatch:DeleteAlarms", "cloudwatch:TagResource", "cloudwatch:UntagResource", "cloudwatch:ListTagsForResource"]
+    resources = ["arn:aws:cloudwatch:*:${local.acct}:alarm:${local.p}-*"]
+  }
+
+  statement {
+    sid = "ListOnlyNotResourceScoped"
+    actions = [
+      "lambda:GetAccountSettings", "lambda:ListFunctions",
+      "sqs:ListQueues", "dynamodb:ListTables", "sns:ListTopics", "iam:ListPolicies"
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid     = "DescribeProjectAlarmsAndLogs"
+    actions = ["cloudwatch:DescribeAlarms", "logs:DescribeLogGroups"]
+    resources = [
+      "arn:aws:cloudwatch:*:${local.acct}:alarm:*",
+      "arn:aws:logs:*:${local.acct}:log-group:*"
+    ]
+  }
+
+  statement {
+    sid       = "ReadBoundaryPolicy"
+    actions   = ["iam:GetPolicy", "iam:GetPolicyVersion"]
+    resources = [aws_iam_policy.workload_boundary.arn]
+  }
+
+  # Roles may be created/changed only if they carry the workload boundary.
+  statement {
+    sid       = "ManageWorkloadRolesWithBoundary"
+    actions   = ["iam:CreateRole", "iam:PutRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:DeleteRolePolicy"]
+    resources = ["arn:aws:iam::${local.acct}:role/${local.p}-*"]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.workload_boundary.arn]
+    }
+  }
+
+  statement {
+    sid = "ReadAndTidyWorkloadRoles"
+    actions = [
+      "iam:GetRole", "iam:GetRolePolicy", "iam:ListRolePolicies", "iam:ListAttachedRolePolicies",
+      "iam:ListInstanceProfilesForRole", "iam:TagRole", "iam:UntagRole",
+      "iam:UpdateRole", "iam:UpdateAssumeRolePolicy", "iam:DeleteRole"
+    ]
+    resources = ["arn:aws:iam::${local.acct}:role/${local.p}-*"]
+  }
+
+  # Never let CI change its own roles or the boundary. Reads stay possible, so ReadBoundaryPolicy works.
+  statement {
+    sid         = "ProtectCiRolesAndBoundary"
+    effect      = "Deny"
+    not_actions = ["iam:Get*", "iam:List*"]
+    resources   = [aws_iam_role.plan.arn, aws_iam_role.apply.arn, aws_iam_policy.workload_boundary.arn]
+  }
+
+  statement {
+    sid       = "DenyBoundaryRemoval"
+    effect    = "Deny"
+    actions   = ["iam:DeleteRolePermissionsBoundary"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "DenyOtherBoundaries"
+    effect    = "Deny"
+    actions   = ["iam:PutRolePermissionsBoundary"]
+    resources = ["*"]
+    condition {
+      test     = "StringNotEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [aws_iam_policy.workload_boundary.arn]
+    }
+  }
+
+  statement {
+    sid       = "PassWorkloadRolesToLambdaOnly"
+    actions   = ["iam:PassRole"]
+    resources = ["arn:aws:iam::${local.acct}:role/${local.p}-*"]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role_policy" "apply" {
+  name   = "fp-apply-scoped"
+  role   = aws_iam_role.apply.id
+  policy = data.aws_iam_policy_document.apply.json
+}
+--- infra/bootstrap/oidc.tf
+# GitHub Actions -> AWS without long-lived keys (SPEC C-5).
+resource "aws_iam_openid_connect_provider" "github" {
+  url            = "https://token.actions.githubusercontent.com"
+  client_id_list = ["sts.amazonaws.com"]
+  # AWS no longer uses this thumbprint for GitHub, but older provider versions require the field.
+  thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
+}
+
+locals {
+  # Repos created after 2026-07-15 put immutable ids in the OIDC subject: repo:OWNER@OWNER-ID/REPO@REPO-ID
+  repo_sub = "repo:${var.github_owner}@${var.github_owner_id}/${var.github_repo}@${var.github_repo_id}"
+}
+
+# ---------- plan role: pull requests, read-only (SPEC section 3 row 8) ----------
+resource "aws_iam_role" "plan" {
+  name                 = "${var.project}-gha-plan"
+  max_session_duration = 3600
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "${local.repo_sub}:pull_request"
+        }
+      }
+    }]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "plan_readonly" {
+  role       = aws_iam_role.plan.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+resource "aws_iam_role_policy" "plan_state" {
+  name = "state-read-and-lock"
+  role = aws_iam_role.plan.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ListStateBucket"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = aws_s3_bucket.state.arn
+      },
+      {
+        Sid      = "ReadState"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = "${aws_s3_bucket.state.arn}/*"
+      },
+      {
+        Sid      = "LockFileOnly"
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:DeleteObject"]
+        Resource = "${aws_s3_bucket.state.arn}/*.tflock"
+      }
+    ]
+  })
+}
+
+# ---------- apply role: GitHub environment only (SPEC section 3 row 9) ----------
+resource "aws_iam_role" "apply" {
+  name                 = "${var.project}-gha-apply"
+  max_session_duration = 3600
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = [for e in var.environments : "${local.repo_sub}:environment:${e}"]
+        }
+      }
+    }]
+  })
+}
+--- infra/bootstrap/state.tf
+data "aws_caller_identity" "current" {}
+
+locals {
+  account_id   = data.aws_caller_identity.current.account_id
+  state_bucket = "${var.project}-tfstate-${local.account_id}"
+}
+
+resource "aws_s3_bucket" "state" {
+  bucket = local.state_bucket
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "aws_s3_bucket_ownership_controls" "state" {
+  bucket = aws_s3_bucket.state.id
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+resource "aws_s3_bucket_versioning" "state" {
+  bucket = aws_s3_bucket.state.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
+  bucket = aws_s3_bucket.state.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "state" {
+  bucket                  = aws_s3_bucket.state.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+resource "aws_s3_bucket_lifecycle_configuration" "state" {
+  bucket = aws_s3_bucket.state.id
+
+  rule {
+    id     = "expire-old-state-versions"
+    status = "Enabled"
+    filter {}
+
+    noncurrent_version_expiration {
+      noncurrent_days = 90
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "state" {
+  bucket = aws_s3_bucket.state.id
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "DenyInsecureTransport"
+      Effect    = "Deny"
+      Principal = "*"
+      Action    = "s3:*"
+      Resource  = [aws_s3_bucket.state.arn, "${aws_s3_bucket.state.arn}/*"]
+      Condition = { Bool = { "aws:SecureTransport" = "false" } }
+    }]
+  })
+  depends_on = [aws_s3_bucket_public_access_block.state]
+}
+--- infra/bootstrap/budget.tf
+# Cost guardrail from day 0 (SPEC section 4). Check current AWS Budgets pricing during pre-flight.
+resource "aws_budgets_budget" "monthly" {
+  name         = "${var.project}-monthly"
+  budget_type  = "COST"
+  limit_amount = tostring(var.budget_limit_usd)
+  limit_unit   = "USD"
+  time_unit    = "MONTHLY"
+
+  dynamic "notification" {
+    for_each = [50, 100]
+    content {
+      comparison_operator        = "GREATER_THAN"
+      threshold                  = notification.value
+      threshold_type             = "PERCENTAGE"
+      notification_type          = "ACTUAL"
+      subscriber_email_addresses = [var.budget_email]
+    }
+  }
+
+  notification {
+    comparison_operator        = "GREATER_THAN"
+    threshold                  = 100
+    threshold_type             = "PERCENTAGE"
+    notification_type          = "FORECASTED"
+    subscriber_email_addresses = [var.budget_email]
+  }
+}
+
+=== SCANNER OUTPUT ===
+Checkov 2026-12-19: 52 passed, 0 failed (before the latest edits). terraform validate: success.
+
+=== OPEN QUESTIONS ===
+None.

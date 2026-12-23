@@ -15,9 +15,29 @@ variable "github_owner" {
   type        = string
 }
 
+variable "github_owner_id" {
+  description = "Numeric GitHub id of the owner (gh api users/<owner> --jq .id)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_owner_id))
+    error_message = "github_owner_id must be the numeric id, not the name."
+  }
+}
+
 variable "github_repo" {
   description = "GitHub repository name (without owner)."
   type        = string
+}
+
+variable "github_repo_id" {
+  description = "Numeric GitHub id of the repo (gh api repos/<owner>/<repo> --jq .id). Create the repo first."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9]+$", var.github_repo_id))
+    error_message = "github_repo_id must be the numeric id, not the name."
+  }
 }
 
 variable "environments" {

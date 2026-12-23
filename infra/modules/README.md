@@ -1,7 +1,9 @@
 # infra/modules
 
 One folder per module, added at the milestone that needs it (SPEC section 7).
-Every module that creates an IAM role takes `permissions_boundary_arn` and sets it on the role.
+Every module that creates an IAM role takes `permissions_boundary_arn` and sets it on the role,
+plus `path = "/fp-workloads/"`. CI may not create roles without both.
+Every resource name ends in `-<env>`: the apply role only covers `fp-*-<env>`.
 Every module that creates a log group takes `log_retention_days` (SPEC C-2).
 
 | Module | Milestone | Creates |

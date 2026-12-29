@@ -16,6 +16,14 @@ real bill should be lower. Infracost is not used: it needs an account and an API
 The SQS line is there even with no uploads: Lambda keeps asking the queue for work. The figure assumes 5 pollers
 that each wait 20 seconds, about 650,000 requests a month. Check it against the real bill after one month.
 
+## M3: read API, alarm, email
+
+| Part | Price | Quiet month |
+|---|---|---|
+| CloudWatch alarm | 0.10 USD per alarm, first 10 free | 0.10 USD, or 0 with the free alarms |
+| Alarm mails | first 1,000 a month free, then 2 USD per 100,000 | 0 |
+| Reading results | 0.1487 USD per million table reads, plus the API of M1 | under 0.01 USD |
+
 ## Worst case
 
 `maximum_concurrency = 2` caps the worker. Two workers busy for a whole month are 5.2 million seconds, about

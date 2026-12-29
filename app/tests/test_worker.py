@@ -163,5 +163,13 @@ def test_an_older_upload_never_replaces_a_newer_result():
     assert result("race")["status"] == "DONE"
 
 
+def test_a_job_sent_again_after_the_file_was_replaced_just_disappears():
+    """The path of docs/runbooks/dlq.md: the new upload already gave DONE when the old job comes back."""
+    upload("replaced", PNG, "image/png")
+    assert run(message("replaced", at="2026-12-29T10:00:05.000Z")) == []
+    assert run(message("replaced", at="2026-12-29T10:00:00.000Z")) == []
+    assert result("replaced")["uploaded_at"] == "2026-12-29T10:00:05.000Z"
+
+
 def test_every_allowed_type_has_a_check():
     assert set(DESCRIBERS) == DEFAULT_LIMITS.allowed_types

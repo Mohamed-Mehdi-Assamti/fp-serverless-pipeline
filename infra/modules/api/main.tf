@@ -1,4 +1,4 @@
-# Upload API, signed callers only: HTTP API -> Lambda "fp-api" -> presigned S3 POST (SPEC section 2, C-3).
+# API, signed callers only: HTTP API -> Lambda "fp-api" -> presigned S3 POST, or a stored result (SPEC section 2, C-3).
 locals {
   name = "${var.project}-api-${var.env}"
 }
@@ -16,7 +16,7 @@ resource "aws_cloudwatch_log_group" "api" {
   retention_in_days = var.log_retention_days
 }
 
-# ---------- role: SPEC section 3 rows 1 and 4, nothing else ----------
+# ---------- role: SPEC section 3 rows 1, 4 and 6, nothing else ----------
 resource "aws_iam_role" "api" {
   name                 = local.name
   path                 = "/${var.project}-workloads/"
@@ -44,6 +44,12 @@ resource "aws_iam_role_policy" "api" {
         Resource = "arn:aws:s3:::${var.upload_bucket}/incoming/*"
       },
       {
+        Sid      = "ReadResults"
+        Effect   = "Allow"
+        Action   = "dynamodb:GetItem"
+        Resource = "arn:aws:dynamodb:${var.region}:${var.account_id}:table/${var.results_table}"
+      },
+      {
         Sid      = "WriteOwnLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
@@ -55,7 +61,7 @@ resource "aws_iam_role_policy" "api" {
 
 resource "aws_lambda_function" "api" {
   #checkov:skip=CKV_AWS_115:New accounts have too little quota to reserve any. The API throttle limits load.
-  #checkov:skip=CKV_AWS_173:The only variable is a bucket name, no secret.
+  #checkov:skip=CKV_AWS_173:The variables are a bucket and a table name, no secrets.
   #checkov:skip=CKV_AWS_116:Called synchronously by API Gateway. A dead-letter queue only applies to async calls.
   function_name    = local.name
   role             = aws_iam_role.api.arn
@@ -68,7 +74,7 @@ resource "aws_lambda_function" "api" {
   timeout          = 10
 
   environment {
-    variables = { UPLOAD_BUCKET = var.upload_bucket }
+    variables = { UPLOAD_BUCKET = var.upload_bucket, RESULTS_TABLE = var.results_table }
   }
 
   depends_on = [aws_cloudwatch_log_group.api, aws_iam_role_policy.api]
@@ -94,6 +100,13 @@ resource "aws_apigatewayv2_route" "create_upload" {
   authorization_type = "AWS_IAM" # a link can be reused until it expires, so strangers must not get one
 }
 
+resource "aws_apigatewayv2_route" "read_upload" {
+  api_id             = aws_apigatewayv2_api.api.id
+  route_key          = "GET /uploads/{id}"
+  target             = "integrations/${aws_apigatewayv2_integration.api.id}"
+  authorization_type = "AWS_IAM"
+}
+
 resource "aws_apigatewayv2_stage" "default" {
   #checkov:skip=CKV_AWS_76:Access logs need account-wide log-delivery permissions for CI. The Lambda logs each upload instead.
   api_id      = aws_apigatewayv2_api.api.id
@@ -113,4 +126,12 @@ resource "aws_lambda_permission" "api_gateway" {
   function_name = aws_lambda_function.api.function_name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_apigatewayv2_api.api.execution_arn}/*/POST/uploads"
+}
+
+resource "aws_lambda_permission" "read_upload" {
+  statement_id  = "AllowHttpApiRead"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.api.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.api.execution_arn}/*/GET/uploads/{id}"
 }

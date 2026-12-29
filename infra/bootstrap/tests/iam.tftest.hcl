@@ -31,6 +31,34 @@ variables {
   environments    = ["dev", "prod"]
 }
 
+override_resource {
+  target          = aws_sns_topic.alerts
+  override_during = plan
+  values          = { arn = "arn:aws:sns:eu-west-3:111111111111:fp-alerts" }
+}
+
+run "alerts" {
+  command = plan
+
+  assert {
+    condition = {
+      for s in jsondecode(aws_sns_topic_policy.alerts.policy).Statement : s.Sid => [s.Effect, s.Principal, s.Action, s.Condition]
+      } == {
+      OnlyOurAlarms = ["Allow", { Service = "cloudwatch.amazonaws.com" }, "sns:Publish", {
+        ArnLike      = { "aws:SourceArn" = "arn:aws:cloudwatch:eu-west-3:111111111111:alarm:fp-*" }
+        StringEquals = { "aws:SourceAccount" = "111111111111" }
+      }]
+      DenyInsecureTransport = ["Deny", "*", "sns:Publish", { Bool = { "aws:SecureTransport" = "false" } }]
+    }
+    error_message = "C-4: only our own alarms may send mails."
+  }
+
+  assert {
+    condition     = aws_sns_topic_subscription.owner.protocol == "email" && aws_sns_topic_subscription.owner.endpoint == var.budget_email
+    error_message = "C-4: alarms must reach the owner by email."
+  }
+}
+
 run "trust" {
   command = plan
 
@@ -161,6 +189,14 @@ run "apply_role" {
       if s.Effect == "Deny" && s.Sid == "ProtectCiRolesAndBoundary" && contains(s.Resource, "arn:aws:iam::111111111111:role/fp-gha-*") && contains(s.Resource, "arn:aws:iam::111111111111:policy/fp-workload-boundary")
     ]) == 1
     error_message = "CI must be denied changes to its own roles and the boundary."
+  }
+
+  assert {
+    condition = [
+      for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s.Resource
+      if contains(flatten([try(s.Action, [])]), "execute-api:Invoke")
+    ] == ["arn:aws:execute-api:eu-west-3:111111111111:*/$default/POST/uploads"]
+    error_message = "Row 9: CI may ask for an upload link, but never read a result."
   }
 
   # IAM limit for inline policies on one role: 10,240 characters, spaces not counted.

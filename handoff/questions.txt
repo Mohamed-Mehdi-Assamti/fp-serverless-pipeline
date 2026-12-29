@@ -1,5 +1,6 @@
-Can a message that is not from our upload bucket reach the job queue?
-Can a job be lost, or stay stuck without reaching the dead-letter queue after 3 tries?
-Is it safe if SQS delivers the same job twice or out of order?
-Can an uploaded file crash the worker, exhaust its memory or time, or make it run very long?
-Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sqs Create/Delete/Get/SetQueueAttributes/tag, dynamodb Create/Delete/Describe/Update/tag, lambda event source mapping Create/Get/Update/Delete/tag, s3:PutBucket*, s3:GetBucket*.
+Can anyone who is not a signed caller of this AWS account read a result, or learn that an upload id exists?
+Can a failed job reach the dead-letter queue without an alarm mail to the owner?
+Can the owner's email address leak through the repository, a pull request, a plan comment or a CI log?
+If someone follows docs/runbooks/dlq.md step by step, does any command fail, lose a job or do more than the text says?
+Does scripts/check_pipeline.py really prove AC-7, or could it pass without the old job being processed again?
+Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sns Create/Delete/Get/SetTopicAttributes, Subscribe/Unsubscribe, Get/SetSubscriptionAttributes, ListSubscriptionsByTopic and tags; cloudwatch PutMetricAlarm/DeleteAlarms/DescribeAlarms and tags; apigateway routes; lambda Add/RemovePermission.

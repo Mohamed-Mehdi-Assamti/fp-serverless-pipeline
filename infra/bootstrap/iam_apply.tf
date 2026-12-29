@@ -204,17 +204,6 @@ data "aws_iam_policy_document" "apply" {
   }
 
   statement {
-    sid = "SnsTopics"
-    actions = [
-      "sns:CreateTopic", "sns:DeleteTopic", "sns:GetTopicAttributes", "sns:SetTopicAttributes",
-      "sns:Subscribe", "sns:Unsubscribe", "sns:ListSubscriptionsByTopic",
-      "sns:GetSubscriptionAttributes", "sns:SetSubscriptionAttributes",
-      "sns:ListTagsForResource", "sns:TagResource", "sns:UntagResource"
-    ]
-    resources = ["arn:aws:sns:*:${local.acct}:${local.p}-*-${each.key}"]
-  }
-
-  statement {
     sid = "LogGroups"
     actions = [
       "logs:CreateLogGroup", "logs:DeleteLogGroup",
@@ -243,7 +232,7 @@ data "aws_iam_policy_document" "apply" {
     sid = "ListOnlyNotResourceScoped"
     actions = [
       "lambda:GetAccountSettings", "lambda:ListFunctions", "lambda:ListEventSourceMappings",
-      "sqs:ListQueues", "dynamodb:ListTables", "sns:ListTopics", "iam:ListPolicies", "logs:DescribeLogGroups"
+      "sqs:ListQueues", "dynamodb:ListTables", "iam:ListPolicies", "logs:DescribeLogGroups"
     ]
     resources = ["*"]
   }

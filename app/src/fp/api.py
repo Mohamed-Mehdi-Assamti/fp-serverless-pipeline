@@ -1,4 +1,7 @@
-"""Upload API (M1): POST /uploads returns a presigned S3 POST. SPEC sections 2 and 3 (row 1), C-3."""
+"""API. POST /uploads returns a presigned S3 POST (C-3), GET /uploads/{id} returns the stored result.
+
+SPEC sections 2 and 3 (rows 1 and 6).
+"""
 
 import base64
 import json
@@ -15,7 +18,13 @@ URL_LIFETIME_SECONDS = 300
 
 
 def handler(event, _context):
-    """Lambda entry point. API Gateway only routes POST /uploads here."""
+    """Lambda entry point. API Gateway only sends these two routes here."""
+    if event["routeKey"] == "GET /uploads/{id}":
+        return read_upload(event["pathParameters"]["id"])
+    return create_upload(event)
+
+
+def create_upload(event) -> dict:
     content_type = read_content_type(event)
     if content_type not in DEFAULT_LIMITS.allowed_types:
         return respond(400, {"error": "bad_type", "allowed": sorted(DEFAULT_LIMITS.allowed_types)})
@@ -24,6 +33,16 @@ def handler(event, _context):
     upload = presign_upload(upload_id, content_type)
     print(json.dumps({"event": "upload_presigned", "upload_id": upload_id, "content_type": content_type}))
     return respond(201, {"upload_id": upload_id, "expires_in": URL_LIFETIME_SECONDS, "upload": upload})
+
+
+def read_upload(upload_id: str) -> dict:
+    """Return the result, or 404 while the file is not processed yet. Unknown ids look the same."""
+    try:
+        uuid.UUID(upload_id)
+    except ValueError:
+        return respond(404, {"error": "not_found"})
+    item = results_table().get_item(Key={"upload_id": upload_id}, ConsistentRead=True).get("Item")
+    return respond(200, item) if item else respond(404, {"error": "not_found"})
 
 
 def read_content_type(event) -> str | None:
@@ -61,9 +80,14 @@ def s3_client():
     )
 
 
+@cache
+def results_table():
+    return boto3.resource("dynamodb").Table(os.environ["RESULTS_TABLE"])
+
+
 def respond(status: int, body: dict) -> dict:
     return {
         "statusCode": status,
         "headers": {"content-type": "application/json"},
-        "body": json.dumps(body),
+        "body": json.dumps(body, default=int),  # DynamoDB returns numbers as Decimal, all of ours are whole
     }

@@ -1,32 +1,70 @@
-# Runbook — DLQ alarm (`fp-jobs-dlq-<env>` has messages)
+# Runbook: files that failed 3 times
 
-Trigger: CloudWatch alarm `fp-jobs-dlq-<env>-not-empty` (SPEC C-4). Filled in at M3; skeleton now.
+Trigger: mail from the alarm `fp-jobs-dlq-not-empty-dev` (SPEC C-4). A file failed 3 times and its job now waits
+in the dead-letter queue `fp-jobs-dlq-dev`. Nothing is urgent: other files keep being processed.
 
-## 1. Look (do not redrive yet)
+**Deadline: 7 days after the upload.** Then the file is deleted (SPEC C-7) and the job cannot run again.
+You get one mail when the queue stops being empty. Later failures send no new mail until it was empty again.
+
+Needs the owner's AWS login (`export AWS_PROFILE=fp`).
+
+## 1. Look
 ```bash
 Q=$(aws sqs get-queue-url --queue-name fp-jobs-dlq-dev --query QueueUrl --output text)
 aws sqs get-queue-attributes --queue-url "$Q" --attribute-names ApproximateNumberOfMessages
-aws sqs receive-message --queue-url "$Q" --max-number-of-messages 5 --visibility-timeout 30 \
-  --attribute-names All --message-attribute-names All
+aws sqs receive-message --queue-url "$Q" --max-number-of-messages 10 --visibility-timeout 5 \
+  --query 'Messages[].[MessageId,Body]' --output text
 ```
-Read the S3 key from each message, then the worker logs for that key:
+One call shows at most 10 messages, often fewer. Repeat it until you have seen them all.
+In the body, `"key":"incoming/<upload id>"` names the file. Then ask why it failed, by upload id and by message id:
 ```bash
-aws logs tail /aws/lambda/fp-worker-dev --since 1h --filter-pattern '"<object-key>"'
+aws dynamodb get-item --table-name fp-results-dev --key '{"upload_id":{"S":"<upload id>"}}'
+aws logs tail /aws/lambda/fp-worker-dev --since 14d --filter-pattern '"<message id>"'
 ```
+Nothing there? A run that was cut off does not log the message id. Look for `'"Task timed out"'` or `'"Runtime exited"'`.
 
-## 2. Classify
-| Cause | Action |
-|---|---|
-| Bad input (wrong type, too large, corrupt) | Leave in DLQ until retention expires, or delete the message; record key + reason |
-| Bug in worker | Fix, deploy, then redrive (step 3) |
-| Transient (throttling, timeout) | Redrive (step 3) |
+## 2. Decide
+| What you see | Cause | Do |
+|---|---|---|
+| `FAILED` with a reason such as `not_a_png` | the file is bad | upload a correct file (below) or not, then step 4 |
+| no item, an error in the log | bug or missing permission | fix it, deploy, step 3 |
+| no item, a timeout or throttling in the log | temporary | step 3 |
+| no item, `NoSuchKey` in the log | the file is gone | step 4 |
 
-## 3. Redrive (after the cause is fixed)
+Replace a bad file like this. The content type must be right, and the new upload is processed on its own:
 ```bash
-aws sqs start-message-move-task --source-arn <dlq-arn> --destination-arn <fp-jobs-dev-arn>
-aws sqs list-message-move-tasks --source-arn <dlq-arn>
+A=$(aws sts get-caller-identity --query Account --output text)
+aws s3 cp <file> "s3://fp-uploads-$A-dev/incoming/<upload id>" --content-type image/png
 ```
-Confirm: results table shows `DONE` for the keys (AC-7), DLQ count returns to 0, alarm returns to OK.
+Its old job is then no longer needed. Running it again (step 3) does no harm: the newer result stays.
 
-## 4. Record
-Add a line to `docs/incidents.md`: date, keys, cause, fix commit.
+## 3. Run the failed jobs again
+This sends **every** message of the dead-letter queue back to the job queue, so do step 4 for bad files first.
+```bash
+D=$(aws sqs get-queue-attributes --queue-url "$Q" --attribute-names QueueArn --query Attributes.QueueArn --output text)
+aws sqs start-message-move-task --source-arn "$D"
+aws sqs list-message-move-tasks --source-arn "$D"
+```
+The move runs in the background: repeat the last command until it says `COMPLETED`.
+Check: the item says `DONE`, the dead-letter queue is empty, and the alarm goes back to `OK` after a few minutes.
+A job that fails again comes back after 3 more tries.
+
+## 4. Drop a job that is not needed
+A dropped job **cannot be brought back**. Bad files may also stay, AWS deletes the message after 14 days, but the
+alarm stays on until then and cannot warn you about the next failure.
+
+Take the messages for one minute, then delete the one you mean by its handle (the long text in the first column):
+```bash
+aws sqs receive-message --queue-url "$Q" --max-number-of-messages 10 --visibility-timeout 60 \
+  --query 'Messages[].[ReceiptHandle,Body]' --output text
+aws sqs delete-message --queue-url "$Q" --receipt-handle "<handle>"
+```
+Only if you have looked at **all** messages and need none of them, empty the whole queue:
+```bash
+aws sqs purge-queue --queue-url "$Q"
+```
+
+## 5. Record
+Add a line to `docs/incidents.md` (create it the first time): date, upload ids, cause, fix.
+
+`scripts/check_pipeline.py` runs the failure, the alarm and step 3 for real with a test file (SPEC AC-7).

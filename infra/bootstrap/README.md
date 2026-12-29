@@ -9,6 +9,7 @@ Creates, once, from your laptop:
 | `fp-gha-plan` role | Read-only, no access to app data; assumable only by pull-request jobs of your repo |
 | `fp-gha-apply-<env>` roles | One per environment, scoped to `fp-*-<env>` resources; assumable only from that GitHub environment |
 | `fp-workload-boundary` policy | Every role CI creates must carry it, so CI cannot create an admin role |
+| `fp-alerts` SNS topic | Mails you when a file fails for good (SPEC C-4). **Click the link in the confirmation mail**, or no alarm mail arrives |
 | `fp-monthly` budget | Email at 50 % / 80 % / 100 % actual and 100 % forecast, counted before credits |
 
 ## Run it

@@ -1,7 +1,10 @@
 import base64
 import json
+import uuid
 
+import boto3
 import pytest
+from moto import mock_aws
 
 from fp import api
 from fp.limits import MB
@@ -11,7 +14,9 @@ from fp.limits import MB
 def lambda_env(monkeypatch):
     env = {
         "UPLOAD_BUCKET": "fp-uploads-111111111111-dev",
+        "RESULTS_TABLE": "fp-results-dev",
         "AWS_REGION": "eu-west-3",
+        "AWS_DEFAULT_REGION": "eu-west-3",
         "AWS_ACCESS_KEY_ID": "fake",
         "AWS_SECRET_ACCESS_KEY": "fake",
         "AWS_SESSION_TOKEN": "fake-token",
@@ -20,10 +25,11 @@ def lambda_env(monkeypatch):
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     api.s3_client.cache_clear()
+    api.results_table.cache_clear()
 
 
 def call(body, **extra):
-    response = api.handler({"body": body, **extra}, None)
+    response = api.handler({"routeKey": "POST /uploads", "body": body, **extra}, None)
     return response["statusCode"], json.loads(response["body"])
 
 
@@ -77,3 +83,33 @@ def test_rejects_anything_else(body):
 def test_rejects_broken_base64():
     status, _ = call("a", isBase64Encoded=True)
     assert status == 400
+
+
+def read(upload_id):
+    response = api.handler({"routeKey": "GET /uploads/{id}", "pathParameters": {"id": upload_id}}, None)
+    return response["statusCode"], json.loads(response["body"])
+
+
+@mock_aws
+def test_reads_a_stored_result():
+    boto3.client("dynamodb").create_table(
+        TableName="fp-results-dev",
+        BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "upload_id", "KeyType": "HASH"}],
+        AttributeDefinitions=[{"AttributeName": "upload_id", "AttributeType": "S"}],
+    )
+    item = {
+        "upload_id": str(uuid.uuid4()),
+        "status": "DONE",
+        "size": 20,
+        "details": {"columns": 2, "rows": 3},
+    }
+    api.results_table().put_item(Item=item)
+
+    assert read(item["upload_id"]) == (200, item)
+    assert read(str(uuid.uuid4())) == (404, {"error": "not_found"})
+
+
+@pytest.mark.parametrize("upload_id", ["", "x", "../secret", "a" * 3000])
+def test_an_id_that_we_never_gave_out_is_not_looked_up(upload_id):
+    assert read(upload_id) == (404, {"error": "not_found"})

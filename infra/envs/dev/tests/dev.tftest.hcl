@@ -81,15 +81,17 @@ run "api" {
     account_id               = "111111111111"
     source_dir               = "../../../app/src"
     upload_bucket            = "fp-uploads-111111111111-dev"
+    results_table            = "fp-results-dev"
     permissions_boundary_arn = "arn:aws:iam::111111111111:policy/fp-workload-boundary"
   }
 
   assert {
     condition = jsondecode(aws_iam_role_policy.api.policy).Statement == [
       { Sid = "PresignUploads", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
+      { Sid = "ReadResults", Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
       { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-api-dev:*" },
     ]
-    error_message = "Section 3 rows 1 and 4: fp-api may only presign uploads and write its logs."
+    error_message = "Section 3 rows 1, 4 and 6: fp-api may only presign uploads, read results and write its logs."
   }
 
   assert {
@@ -108,8 +110,8 @@ run "api" {
   }
 
   assert {
-    condition     = aws_apigatewayv2_route.create_upload.authorization_type == "AWS_IAM"
-    error_message = "Only signed callers may get an upload link."
+    condition     = aws_apigatewayv2_route.create_upload.authorization_type == "AWS_IAM" && aws_apigatewayv2_route.read_upload.authorization_type == "AWS_IAM"
+    error_message = "Only signed callers may get an upload link or read a result."
   }
 
   assert {
@@ -118,8 +120,8 @@ run "api" {
   }
 
   assert {
-    condition     = aws_lambda_permission.api_gateway.source_arn == "arn:aws:execute-api:eu-west-3:111111111111:abc/*/POST/uploads"
-    error_message = "Only our route may call the function."
+    condition     = aws_lambda_permission.api_gateway.source_arn == "arn:aws:execute-api:eu-west-3:111111111111:abc/*/POST/uploads" && aws_lambda_permission.read_upload.source_arn == "arn:aws:execute-api:eu-west-3:111111111111:abc/*/GET/uploads/{id}"
+    error_message = "Only our two routes may call the function."
   }
 }
 
@@ -255,6 +257,40 @@ run "worker" {
   assert {
     condition     = length(aws_lambda_function.worker.vpc_config) == 0 && aws_cloudwatch_log_group.worker.retention_in_days == 14
     error_message = "C-1 and C-2: no VPC, and log retention must follow log_retention_days."
+  }
+}
+
+run "alerts" {
+  command = plan
+  module {
+    source = "../../modules/alerts"
+  }
+  variables {
+    dead_letter_queue_name = "fp-jobs-dlq-dev"
+    alerts_topic_arn       = "arn:aws:sns:eu-west-3:111111111111:fp-alerts"
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_metric_alarm.dead_letters.namespace == "AWS/SQS" &&
+      aws_cloudwatch_metric_alarm.dead_letters.metric_name == "ApproximateNumberOfMessagesVisible" &&
+      aws_cloudwatch_metric_alarm.dead_letters.dimensions == tomap({ QueueName = "fp-jobs-dlq-dev" }) &&
+      aws_cloudwatch_metric_alarm.dead_letters.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.dead_letters.threshold == 0 &&
+      aws_cloudwatch_metric_alarm.dead_letters.statistic == "Maximum" &&
+      aws_cloudwatch_metric_alarm.dead_letters.treat_missing_data == "notBreaching"
+    )
+    error_message = "C-4: the alarm fires when the dead-letter queue has any message."
+  }
+
+  assert {
+    condition     = aws_cloudwatch_metric_alarm.dead_letters.alarm_actions == toset(["arn:aws:sns:eu-west-3:111111111111:fp-alerts"])
+    error_message = "C-4: the alarm must reach the owner by email."
+  }
+
+  assert {
+    condition     = endswith(aws_cloudwatch_metric_alarm.dead_letters.alarm_name, "-dev")
+    error_message = "Section 3 row 9: CI may only manage names that end with the environment."
   }
 }
 

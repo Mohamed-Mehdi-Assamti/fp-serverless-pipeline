@@ -61,7 +61,7 @@ A permission that is not in this table is a finding.
 | 6 | Lambda role `fp-api-<env>` | dynamodb:GetItem | table `fp-results-<env>` only |
 | 7 | S3 bucket notification | sqs:SendMessage (queue policy, condition aws:SourceArn = upload bucket) | queue `fp-jobs-<env>` |
 | 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
-| 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`); execute-api:Invoke on `POST /uploads` for the smoke test | `fp-*-<env>` only (exception: API Gateway routes, integrations, stages and tags are limited by region and path, IAM has no name condition for them); trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
+| 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`); execute-api:Invoke on `POST /uploads` for the smoke test | `fp-*-<env>` only (exception: API Gateway routes, integrations, stages and tags are limited by region and path, IAM has no name condition for them; Lambda event source mappings have random ids, so they are limited by function name and their tags by account only); trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
 | 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
 
 ## 4. Cost ceiling
@@ -113,4 +113,4 @@ A permission that is not in this table is a finding.
 
 - Q-1 Region: decided 2026-12-23, `eu-west-3` (Paris).
 - Q-2 M1 front door: decided 2026-12-23, API Gateway HTTP API (see ADR 0004).
-- Q-3 Processing step for M2: checksum + metadata only, or thumbnails for images?
+- Q-3 Processing step for M2: decided 2026-12-29, check the real file type, then store checksum + metadata. No thumbnails.

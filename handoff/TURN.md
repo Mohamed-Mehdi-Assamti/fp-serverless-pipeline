@@ -2,12 +2,12 @@
 
 | Field | Value |
 |---|---|
-| Milestone | M0 — bootstrap |
-| Round | R1 done, decisions recorded |
+| Milestone | M1 — upload bucket + presign API |
+| Round | R2 done, fixes in |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | infra/bootstrap applied 2026-12-23 (16 resources). Next: AC-8, a PR that shows a plan through the OIDC role |
-| Last round | R1 — infra/bootstrap, 14 findings, see handoff/R1/review-R1.md |
+| Status | M1 ready to deploy. Order: apply infra/bootstrap from the laptop first, then merge, then approve the `dev` deploy |
+| Last round | R2 — M1 upload API, 10 findings, see handoff/R2/review-R2.md |
 
 ## Round procedure
 1. Owner updates SPEC.md / this file.

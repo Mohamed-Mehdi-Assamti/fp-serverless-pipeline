@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # never cut off a running deploy
 
 env:
     TF_VERSION: "1.17.3"   # any >= 1.10 (S3 native locking); pin what you have locally
@@ -52,8 +52,10 @@ jobs:
             terraform -chdir=$d init -backend=false -input=false
             terraform -chdir=$d validate
           done
-      - name: terraform test (IAM rules, no credentials)
-        run: terraform -chdir=infra/bootstrap test
+      - name: terraform test (SPEC rules, no credentials)
+        run: |
+          terraform -chdir=infra/bootstrap test
+          terraform -chdir=infra/envs/dev test
 
   security:
     runs-on: ubuntu-latest
@@ -125,4 +127,39 @@ jobs:
             const body = '### terraform plan (dev)\n```\n' + plan.slice(0, 60000) + '\n```';
             await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
 
-  # apply job is added at M1 with `environment: dev` (manual approval) and AWS_APPLY_ROLE_ARN.
+  apply:
+    # Runs after a merge to main and waits for the owner's approval (GitHub environment "dev").
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.TF_STATE_BUCKET != ''
+    needs: [lint, validate, security, test]
+    runs-on: ubuntu-latest
+    environment: dev
+    permissions:
+      contents: read
+      id-token: write        # OIDC token for AWS
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'eu-west-3' }}
+      - name: write backend.hcl
+        run: |
+          cat > infra/envs/dev/backend.hcl <<HCL
+          bucket       = "${{ vars.TF_STATE_BUCKET }}"
+          key          = "envs/dev/terraform.tfstate"
+          region       = "${{ vars.AWS_REGION || 'eu-west-3' }}"
+          encrypt      = true
+          use_lockfile = true
+          HCL
+      - name: terraform apply
+        working-directory: infra/envs/dev
+        run: |
+          terraform init -input=false -backend-config=backend.hcl
+          terraform apply -input=false -no-color -lock-timeout=60s -auto-approve
+          echo "API_URL=$(terraform output -raw api_url)" >> "$GITHUB_ENV"
+      - name: smoke test the live API (SPEC AC-3, AC-4)
+        run: python3 scripts/smoke_upload.py "$API_URL"

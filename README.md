@@ -4,7 +4,7 @@ Upload a file through a presigned POST, process it asynchronously (S3 â†’ SQS â†
 read the result through an API. Failures go to a dead-letter queue with an alarm and a runbook.
 All infrastructure is Terraform; CI deploys through GitHub OIDC with no stored AWS keys.
 
-> Status: **M0 (bootstrap) not yet applied.** See `SPEC.md` section 7 for milestones.
+> Status: **M0 done** (AWS bootstrap, OIDC). **M1 in progress** (upload bucket + API). See `SPEC.md` section 7 for milestones.
 
 ## Repository map
 
@@ -18,7 +18,7 @@ All infrastructure is Terraform; CI deploys through GitHub OIDC with no stored A
 | `handoff/` | Author/Critic review rounds: packets sent, reviews received, decisions |
 | `docs/adr/` | Architecture decision records |
 | `docs/threat-model.md`, `docs/runbooks/` | Security model and operations |
-| `.github/workflows/ci.yml` | CI gates: fmt, tflint, ruff, validate, checkov, gitleaks, pytest, plan |
+| `.github/workflows/ci.yml` | CI gates: fmt, tflint, ruff, validate, checkov, gitleaks, pytest, plan; deploy to dev after a merge and approval |
 
 ## How this repo is built (two-model workflow)
 

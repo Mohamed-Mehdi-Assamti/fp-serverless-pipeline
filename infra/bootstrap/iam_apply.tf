@@ -1,7 +1,6 @@
 # Permissions for the CI apply roles, one per environment (SPEC section 3 rows 9-10).
 # Rules: list actions one by one (no "service:*"), manage resources but never read app data,
 # and only touch resources named fp-*-<env>. Widen only through a SPEC change + Critic review.
-# API Gateway permissions are deliberately absent until SPEC Q-2 is decided.
 
 locals {
   p    = var.project
@@ -121,6 +120,58 @@ data "aws_iam_policy_document" "apply" {
     sid       = "LambdaEventSourceMappingTags"
     actions   = ["lambda:TagResource", "lambda:UntagResource", "lambda:ListTags"]
     resources = ["arn:aws:lambda:*:${local.acct}:event-source-mapping:*"]
+  }
+
+  # API ids are random, so the API itself is matched by name. IAM has no name condition for the parts
+  # inside an API (routes, integrations, stages) or for tags: those are limited by region and path only
+  # (exception recorded in SPEC section 3 row 9).
+  statement {
+    sid       = "CreateHttpApis"
+    actions   = ["apigateway:POST"]
+    resources = ["arn:aws:apigateway:${var.region}::/apis"]
+    condition {
+      test     = "StringLike"
+      variable = "apigateway:Request/ApiName"
+      values   = ["${local.p}-*-${each.key}"]
+    }
+  }
+
+  statement {
+    sid       = "ChangeOwnHttpApis"
+    actions   = ["apigateway:PATCH", "apigateway:DELETE"]
+    resources = ["arn:aws:apigateway:${var.region}::/apis/*"]
+    condition {
+      test     = "StringLike"
+      variable = "apigateway:Resource/ApiName"
+      values   = ["${local.p}-*-${each.key}"]
+    }
+  }
+
+  statement {
+    sid     = "HttpApiParts"
+    actions = ["apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
+    resources = [
+      for part in ["routes", "integrations", "stages"] : "arn:aws:apigateway:${var.region}::/apis/*/${part}*"
+    ]
+  }
+
+  statement {
+    sid       = "ReadHttpApis"
+    actions   = ["apigateway:GET"]
+    resources = ["arn:aws:apigateway:${var.region}::/apis", "arn:aws:apigateway:${var.region}::/apis/*", "arn:aws:apigateway:${var.region}::/tags/*"]
+  }
+
+  statement {
+    sid       = "TagHttpApis"
+    actions   = ["apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
+    resources = ["arn:aws:apigateway:${var.region}::/tags/*"]
+  }
+
+  # The smoke test after a deploy calls our one route. It returns an upload link, never stored data.
+  statement {
+    sid       = "SmokeTestUploadRoute"
+    actions   = ["execute-api:Invoke"]
+    resources = ["arn:aws:execute-api:${var.region}:${local.acct}:*/$default/POST/uploads"]
   }
 
   statement {

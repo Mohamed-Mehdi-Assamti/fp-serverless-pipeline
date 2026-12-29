@@ -127,6 +127,35 @@ run "apply_role" {
   }
 
   assert {
+    condition = {
+      for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s.Sid => s.Condition
+      if contains(["CreateHttpApis", "ChangeOwnHttpApis"], s.Sid)
+      } == {
+      CreateHttpApis    = { StringLike = { "apigateway:Request/ApiName" = "fp-*-dev" } }
+      ChangeOwnHttpApis = { StringLike = { "apigateway:Resource/ApiName" = "fp-*-dev" } }
+    }
+    error_message = "Row 9: CI may create, change or delete only APIs named fp-*-<env>."
+  }
+
+  # Everything else that writes to API Gateway must be one of the path-limited exceptions in row 9.
+  assert {
+    condition = toset([
+      for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s.Sid
+      if s.Effect == "Allow" && anytrue([for a in flatten([try(s.Action, [])]) : startswith(a, "apigateway:") && a != "apigateway:GET"])
+    ]) == toset(["CreateHttpApis", "ChangeOwnHttpApis", "HttpApiParts", "TagHttpApis"])
+    error_message = "Row 9: unexpected API Gateway write permission."
+  }
+
+  assert {
+    condition = alltrue(flatten([
+      for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : [
+        for r in flatten([s.Resource]) : startswith(r, "arn:aws:apigateway:eu-west-3::/") && r != "arn:aws:apigateway:eu-west-3::/*"
+      ] if anytrue([for a in flatten([try(s.Action, [])]) : startswith(a, "apigateway:")])
+    ]))
+    error_message = "Row 9: API Gateway permissions stay in our region and never cover everything."
+  }
+
+  assert {
     condition = length([
       for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s
       if s.Effect == "Deny" && s.Sid == "ProtectCiRolesAndBoundary" && contains(s.Resource, "arn:aws:iam::111111111111:role/fp-gha-*") && contains(s.Resource, "arn:aws:iam::111111111111:policy/fp-workload-boundary")

@@ -1,0 +1,1545 @@
+ROLE: You are the Critic in an Author/Critic review. Review ONLY the material below against the SPEC excerpt. This is round R2.
+Focus: security, IAM least privilege (against the SPEC IAM matrix), cost, failure modes and edge cases, missing tests.
+OUTPUT FORMAT: one block per finding, exactly:
+ID: R2-NN | Severity: critical/high/medium/low | File: path:line
+Claim: ...
+Violates: SPEC section/row, constraint or AC id (or 'none - best practice')
+Verify: a command or test that proves it
+Fix: ...
+Then answer the open questions. Flag any scanner finding you think should be suppressed, with the reason.
+A finding without a Verify step is advisory only. Do not write code beyond the Fix line.
+
+=== SPEC EXCERPT (verbatim) ===
+## 3. IAM matrix
+
+Every row is one principal → actions → exact resources. The Critic checks code against this table.
+A permission that is not in this table is a finding.
+
+| # | Principal | Allowed actions | Resources |
+|---|-----------|-----------------|-----------|
+| 1 | Lambda role `fp-api-<env>` | s3:PutObject (presign only) | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 2 | Lambda role `fp-worker-<env>` | s3:GetObject | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 3 | Lambda role `fp-worker-<env>` | dynamodb:PutItem, dynamodb:GetItem | table `fp-results-<env>` only |
+| 4 | Lambda roles `fp-*-<env>` | logs:CreateLogStream, logs:PutLogEvents | own log group `/aws/lambda/<function>` only |
+| 5 | Lambda role `fp-worker-<env>` | sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility | queue `fp-jobs-<env>` only |
+| 6 | Lambda role `fp-api-<env>` | dynamodb:GetItem | table `fp-results-<env>` only |
+| 7 | S3 bucket notification | sqs:SendMessage (queue policy, condition aws:SourceArn = upload bucket) | queue `fp-jobs-<env>` |
+| 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
+| 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`) | `fp-*-<env>` only; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
+| 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
+
+## 4. Cost ceiling
+
+- Dev target: **< 5 USD / month**, ideally 0 inside Free plan credits.
+- AWS Budget created in bootstrap; alerts at 50 % and 100 % of the monthly limit (email).
+- Infracost (or a manual estimate) attached to any PR that adds a billable resource.
+
+## 5. Constraints
+
+- **C-1** No NAT Gateway. Lambda runs outside a VPC unless a later milestone requires it (needs an ADR).
+- **C-2** Every CloudWatch Log Group sets `retention_in_days` between 7 and 14. Never infinite.
+- **C-3** Uploads only via presigned S3 **POST** (not PUT: only a POST policy can enforce a size range),
+  with a file-size cap (`content-length-range`, default 10 MB)
+  and a content-type allowlist (default: `image/png`, `image/jpeg`, `application/pdf`, `text/csv`).
+- **C-4** CloudWatch alarm when DLQ `ApproximateNumberOfMessagesVisible > 0`, notifying SNS email;
+  inspection/redrive runbook at `docs/runbooks/dlq.md`.
+- **C-5** No long-lived AWS access keys anywhere (repo, CI secrets, laptop profiles for CI). CI uses OIDC.
+- **C-6** Terraform remote state in an encrypted, versioned S3 bucket with state locking
+  (S3 native lock file, `use_lockfile = true`). Bootstrap state stays local and git-ignored.
+- **C-7** Upload bucket: all public access blocked, default encryption on, objects under `incoming/`
+  expire after 7 days in dev.
+- **C-8** Everything is reproducible: `terraform destroy` then `terraform apply` restores a working env.
+
+
+=== GIT DIFF (raw: git diff main...HEAD) ===
+diff --git a/.checkov.yaml b/.checkov.yaml
+index 97cfaa9..c30d6d1 100644
+--- a/.checkov.yaml
++++ b/.checkov.yaml
+@@ -11,4 +11,9 @@ skip-check:
+   - CKV_AWS_18    # S3 access logging: needs a second bucket, out of scope for dev
+   - CKV_AWS_158   # CloudWatch Logs KMS: KMS key cost/complexity not required by SPEC
+   - CKV_AWS_145   # S3 KMS: SPEC AC-3 satisfied with SSE-S3 (AES256)
++  - CKV_AWS_117   # Lambda in a VPC: SPEC C-1 and ADR 0002 keep Lambda outside a VPC
++  - CKV_AWS_115   # Lambda reserved concurrency: new accounts have too little quota to reserve any; the API throttle limits load
++  - CKV_AWS_272   # Lambda code signing: code only arrives from CI after review and approval
++  - CKV_AWS_173   # KMS for Lambda variables: they hold a bucket name, no secrets
++  - CKV_AWS_50    # X-Ray tracing: planned for M4, needs a SPEC row first
+   - CKV2_AWS_62   # S3 event notifications: state bucket needs none; upload bucket sets them in M1
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 578f4d6..2716ef8 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -12,7 +12,7 @@ permissions:
+ 
+ concurrency:
+   group: ci-${{ github.ref }}
+-  cancel-in-progress: true
++  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # never cut off a running deploy
+ 
+ env:
+     TF_VERSION: "1.17.3"   # any >= 1.10 (S3 native locking); pin what you have locally
+@@ -52,8 +52,10 @@ jobs:
+             terraform -chdir=$d init -backend=false -input=false
+             terraform -chdir=$d validate
+           done
+-      - name: terraform test (IAM rules, no credentials)
+-        run: terraform -chdir=infra/bootstrap test
++      - name: terraform test (SPEC rules, no credentials)
++        run: |
++          terraform -chdir=infra/bootstrap test
++          terraform -chdir=infra/envs/dev test
+ 
+   security:
+     runs-on: ubuntu-latest
+@@ -125,4 +127,44 @@ jobs:
+             const body = '### terraform plan (dev)\n```\n' + plan.slice(0, 60000) + '\n```';
+             await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body });
+ 
+-  # apply job is added at M1 with `environment: dev` (manual approval) and AWS_APPLY_ROLE_ARN.
++  apply:
++    # Runs after a merge to main and waits for the owner's approval (GitHub environment "dev").
++    if: github.event_name == 'push' && vars.TF_STATE_BUCKET != ''
++    needs: [lint, validate, security, test]
++    runs-on: ubuntu-latest
++    environment: dev
++    permissions:
++      contents: read
++      id-token: write        # OIDC token for AWS
++    steps:
++      - uses: actions/checkout@v7
++      - uses: hashicorp/setup-terraform@v4
++        with:
++          terraform_version: ${{ env.TF_VERSION }}
++          terraform_wrapper: false
++      - uses: aws-actions/configure-aws-credentials@v6
++        with:
++          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
++          aws-region: ${{ vars.AWS_REGION || 'eu-west-3' }}
++      - name: write backend.hcl
++        run: |
++          cat > infra/envs/dev/backend.hcl <<HCL
++          bucket       = "${{ vars.TF_STATE_BUCKET }}"
++          key          = "envs/dev/terraform.tfstate"
++          region       = "${{ vars.AWS_REGION || 'eu-west-3' }}"
++          encrypt      = true
++          use_lockfile = true
++          HCL
++      - name: terraform apply
++        working-directory: infra/envs/dev
++        run: |
++          terraform init -input=false -backend-config=backend.hcl
++          terraform apply -input=false -no-color -lock-timeout=60s -auto-approve
++          echo "API_URL=$(terraform output -raw api_url)" >> "$GITHUB_ENV"
++      - uses: actions/setup-python@v7
++        with:
++          python-version: "3.12"
++      - name: smoke test the live API (SPEC AC-4)
++        run: |
++          pip install urllib3
++          python scripts/smoke_upload.py "$API_URL"
+diff --git a/Makefile b/Makefile
+index 6921a0d..cd35617 100644
+--- a/Makefile
++++ b/Makefile
+@@ -23,6 +23,7 @@ validate:
+ 	terraform -chdir=infra/bootstrap init -backend=false -input=false >/dev/null && terraform -chdir=infra/bootstrap validate
+ 	terraform -chdir=infra/bootstrap test
+ 	terraform -chdir=$(TF_DIR) init -backend=false -input=false >/dev/null && terraform -chdir=$(TF_DIR) validate
++	terraform -chdir=$(TF_DIR) test
+ 
+ plan:
+ 	terraform -chdir=$(TF_DIR) init -input=false -backend-config=backend.hcl
+diff --git a/README.md b/README.md
+index 82fc00c..fe2e98e 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@ Upload a file through a presigned POST, process it asynchronously (S3 → SQS 
+ read the result through an API. Failures go to a dead-letter queue with an alarm and a runbook.
+ All infrastructure is Terraform; CI deploys through GitHub OIDC with no stored AWS keys.
+ 
+-> Status: **M0 (bootstrap) not yet applied.** See `SPEC.md` section 7 for milestones.
++> Status: **M0 done** (AWS bootstrap, OIDC). **M1 in progress** (upload bucket + API). See `SPEC.md` section 7 for milestones.
+ 
+ ## Repository map
+ 
+@@ -18,7 +18,7 @@ All infrastructure is Terraform; CI deploys through GitHub OIDC with no stored A
+ | `handoff/` | Author/Critic review rounds: packets sent, reviews received, decisions |
+ | `docs/adr/` | Architecture decision records |
+ | `docs/threat-model.md`, `docs/runbooks/` | Security model and operations |
+-| `.github/workflows/ci.yml` | CI gates: fmt, tflint, ruff, validate, checkov, gitleaks, pytest, plan |
++| `.github/workflows/ci.yml` | CI gates: fmt, tflint, ruff, validate, checkov, gitleaks, pytest, plan; deploy to dev after a merge and approval |
+ 
+ ## How this repo is built (two-model workflow)
+ 
+diff --git a/SPEC.md b/SPEC.md
+index 5eb0b93..f07534e 100644
+--- a/SPEC.md
++++ b/SPEC.md
+@@ -3,7 +3,7 @@
+ > Single source of truth. **Only the project owner edits this file.** Models propose changes in
+ > `handoff/`; the owner accepts them here. Section numbers are stable: packets quote them by number.
+ 
+-Status: DRAFT v0.1 · Owner: Mohamed Mehdi · Last edited: 2026-12-23
++Status: DRAFT v0.1 · Owner: Mohamed Mehdi · Last edited: 2026-12-29
+ 
+ ---
+ 
+@@ -112,5 +112,5 @@ A permission that is not in this table is a finding.
+ ## 8. Open questions
+ 
+ - Q-1 Region: decided 2026-12-23, `eu-west-3` (Paris).
+-- Q-2 API Gateway HTTP API vs Lambda Function URL for M1? (Affects apply-role permissions — not granted yet.)
++- Q-2 M1 front door: decided 2026-12-23, API Gateway HTTP API (see ADR 0004).
+ - Q-3 Processing step for M2: checksum + metadata only, or thumbnails for images?
+diff --git a/app/src/fp/api.py b/app/src/fp/api.py
+new file mode 100644
+index 0000000..fb0c769
+--- /dev/null
++++ b/app/src/fp/api.py
+@@ -0,0 +1,69 @@
++"""Upload API (M1): POST /uploads returns a presigned S3 POST. SPEC sections 2 and 3 (row 1), C-3."""
++
++import base64
++import json
++import os
++import uuid
++from functools import cache
++
++import boto3
++from botocore.config import Config
++
++from fp.limits import DEFAULT_LIMITS, UploadLimits
++
++URL_LIFETIME_SECONDS = 300
++
++
++def handler(event, _context):
++    """Lambda entry point. API Gateway only routes POST /uploads here."""
++    content_type = read_content_type(event)
++    if content_type not in DEFAULT_LIMITS.allowed_types:
++        return respond(400, {"error": "bad_type", "allowed": sorted(DEFAULT_LIMITS.allowed_types)})
++
++    upload_id = str(uuid.uuid4())
++    upload = presign_upload(upload_id, content_type)
++    print(json.dumps({"event": "upload_presigned", "upload_id": upload_id, "content_type": content_type}))
++    return respond(201, {"upload_id": upload_id, "expires_in": URL_LIFETIME_SECONDS, "upload": upload})
++
++
++def read_content_type(event) -> str | None:
++    """Return content_type from a body like {"content_type": "image/png"}, or None if the body is unusable."""
++    body = event.get("body") or ""
++    try:
++        if event.get("isBase64Encoded"):
++            body = base64.b64decode(body)
++        value = json.loads(body)["content_type"]
++    except (ValueError, KeyError, TypeError):
++        return None
++    return value if isinstance(value, str) else None
++
++
++def presign_upload(upload_id: str, content_type: str, limits: UploadLimits = DEFAULT_LIMITS) -> dict:
++    """Return the url and form fields for one upload. S3 itself rejects a wrong key, type or size (AC-4)."""
++    return s3_client().generate_presigned_post(
++        Bucket=os.environ["UPLOAD_BUCKET"],
++        Key=f"{limits.key_prefix}{upload_id}",
++        Fields={"Content-Type": content_type},
++        Conditions=[{"Content-Type": content_type}, ["content-length-range", 1, limits.max_bytes]],
++        ExpiresIn=URL_LIFETIME_SECONDS,
++    )
++
++
++@cache
++def s3_client():
++    """Regional endpoint: the global one answers new buckets with a redirect, which breaks form uploads."""
++    region = os.environ["AWS_REGION"]
++    return boto3.client(
++        "s3",
++        region_name=region,
++        endpoint_url=f"https://s3.{region}.amazonaws.com",
++        config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
++    )
++
++
++def respond(status: int, body: dict) -> dict:
++    return {
++        "statusCode": status,
++        "headers": {"content-type": "application/json"},
++        "body": json.dumps(body),
++    }
+diff --git a/app/tests/test_api.py b/app/tests/test_api.py
+new file mode 100644
+index 0000000..8a38a19
+--- /dev/null
++++ b/app/tests/test_api.py
+@@ -0,0 +1,77 @@
++import base64
++import json
++
++import pytest
++
++from fp import api
++from fp.limits import MB
++
++
++@pytest.fixture(autouse=True)
++def lambda_env(monkeypatch):
++    env = {
++        "UPLOAD_BUCKET": "fp-uploads-111111111111-dev",
++        "AWS_REGION": "eu-west-3",
++        "AWS_ACCESS_KEY_ID": "fake",
++        "AWS_SECRET_ACCESS_KEY": "fake",
++        "AWS_SESSION_TOKEN": "fake-token",
++    }
++    for name, value in env.items():
++        monkeypatch.setenv(name, value)
++    monkeypatch.delenv("AWS_PROFILE", raising=False)
++    api.s3_client.cache_clear()
++
++
++def call(body, **extra):
++    response = api.handler({"body": body, **extra}, None)
++    return response["statusCode"], json.loads(response["body"])
++
++
++def test_returns_a_presigned_post_with_the_spec_limits():
++    status, body = call('{"content_type": "image/png"}')
++    fields = body["upload"]["fields"]
++    policy = json.loads(base64.b64decode(fields["policy"]))["conditions"]
++
++    assert status == 201
++    assert body["upload"]["url"] == "https://fp-uploads-111111111111-dev.s3.eu-west-3.amazonaws.com/"
++    assert fields["key"] == f"incoming/{body['upload_id']}"
++    assert ["content-length-range", 1, 10 * MB] in policy
++    assert {"Content-Type": "image/png"} in policy
++    assert {"key": fields["key"]} in policy
++    assert {"bucket": "fp-uploads-111111111111-dev"} in policy
++
++
++def test_every_upload_gets_its_own_key():
++    _, first = call('{"content_type": "text/csv"}')
++    _, second = call('{"content_type": "text/csv"}')
++    assert first["upload"]["fields"]["key"] != second["upload"]["fields"]["key"]
++
++
++def test_accepts_a_base64_body():
++    status, _ = call(base64.b64encode(b'{"content_type": "text/csv"}').decode(), isBase64Encoded=True)
++    assert status == 201
++
++
++@pytest.mark.parametrize(
++    "body",
++    [
++        None,
++        "",
++        "not json",
++        "[]",
++        "{}",
++        '"image/png"',
++        '{"content_type": null}',
++        '{"content_type": ["image/png"]}',
++        '{"content_type": "application/x-msdownload"}',
++    ],
++)
++def test_rejects_anything_else(body):
++    status, answer = call(body)
++    assert status == 400
++    assert answer["error"] == "bad_type"
++
++
++def test_rejects_broken_base64():
++    status, _ = call("a", isBase64Encoded=True)
++    assert status == 400
+diff --git a/docs/adr/0003-checkov-suppressions.md b/docs/adr/0003-checkov-suppressions.md
+index 8ead5dd..39db402 100644
+--- a/docs/adr/0003-checkov-suppressions.md
++++ b/docs/adr/0003-checkov-suppressions.md
+@@ -10,5 +10,9 @@ Skip in `.checkov.yaml`: CKV_AWS_338 (conflicts with SPEC C-2), CKV_AWS_144, CKV
+ CKV_AWS_145 (SSE-S3 satisfies AC-3), CKV2_AWS_62 (state bucket only; upload bucket configures notifications in M1).
+ Never skip IAM wildcard checks (CKV_AWS_289/290/355), log retention (CKV_AWS_66) or public access block (CKV2_AWS_6).
+ 
++Added in M1 (2026-12-29, proposed): CKV_AWS_117 (SPEC C-1), CKV_AWS_115 (new accounts cannot reserve concurrency),
++CKV_AWS_272, CKV_AWS_173 (no secrets in variables), CKV_AWS_50 (X-Ray is M4). Four single-resource skips sit next to the code
++they cover: CKV_AWS_21, CKV_AWS_116, CKV_AWS_309, CKV_AWS_76.
++
+ ## Consequences
+ Every new skip needs a line in `.checkov.yaml` with its reason and an update to this ADR.
+diff --git a/docs/adr/0004-http-api-front-door.md b/docs/adr/0004-http-api-front-door.md
+new file mode 100644
+index 0000000..fe3320a
+--- /dev/null
++++ b/docs/adr/0004-http-api-front-door.md
+@@ -0,0 +1,15 @@
++# 0004 — API Gateway HTTP API as the front door
++
++Date: 2026-12-23 · Status: **accepted**
++
++## Context
++The upload API is public (SPEC section 1: no user accounts). It needs a request limit so a flood cannot burn the budget.
++A Lambda Function URL is simpler and has no extra charge, but no built-in throttling.
++
++## Decision
++Use an API Gateway HTTP API with a stage throttle (1 request/s, burst 5). About 1 USD per million requests, so close to 0 here.
++
++## Consequences
++The CI apply role gets API Gateway permissions. API ids are random, so the API itself is limited by name (`fp-*-<env>`),
++but IAM has no name condition for routes, integrations, stages and tags: those are limited by path only.
++Acceptable while this account holds nothing but this project.
+diff --git a/docs/threat-model.md b/docs/threat-model.md
+index e26adca..2f7e1de 100644
+--- a/docs/threat-model.md
++++ b/docs/threat-model.md
+@@ -10,5 +10,5 @@ Owner fills this in during M1; the Critic attacks it for missing threats each mi
+ | T4 | Worker | DoS: poison message loops | maxReceiveCount 3 -> DLQ, alarm (C-4) | AC-6 |
+ | T5 | CI | Elevation: CI creates admin role | permissions boundary + deny on CI roles (IAM rows 9-10) | `infra/bootstrap/tests/iam.tftest.hcl`, Access Analyzer |
+ | T6 | Repo | Information disclosure: leaked keys | OIDC only (C-5), gitleaks in CI | CI security job |
+-| T7 | Billing | DoS-by-cost: upload flood | size cap, 7-day expiry (C-7), budget alerts | budget email test |
+-| T8 | ... | ... | ... | ... |
++| T7 | Billing | DoS-by-cost: upload flood | API throttle (1 request/s, burst 5), size cap, links valid 5 minutes, 7-day expiry (C-7), budget alerts | `infra/envs/dev/tests`, budget email test |
++| T8 | HTTP API | Spoofing: anonymous callers | accepted: accounts are a non-goal (SPEC section 1); callers get one write-only link and cannot list or read files | AC-3, AC-4 |
+diff --git a/handoff/TURN.md b/handoff/TURN.md
+index ca99698..afefb9c 100644
+--- a/handoff/TURN.md
++++ b/handoff/TURN.md
+@@ -2,11 +2,11 @@
+ 
+ | Field | Value |
+ |---|---|
+-| Milestone | M0 — bootstrap |
+-| Round | R1 done, decisions recorded |
++| Milestone | M1 — upload bucket + presign API |
++| Round | R2, waiting for review |
+ | Author | Claude |
+ | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
+-| Status | infra/bootstrap applied 2026-12-23 (16 resources). Next: AC-8, a PR that shows a plan through the OIDC role |
++| Status | M0 done (AC-8 shown on PR 1). M1 code written, nothing deployed yet |
+ | Last round | R1 — infra/bootstrap, 14 findings, see handoff/R1/review-R1.md |
+ 
+ ## Round procedure
+diff --git a/handoff/questions.txt b/handoff/questions.txt
+index e69de29..9dcce13 100644
+--- a/handoff/questions.txt
++++ b/handoff/questions.txt
+@@ -0,0 +1,5 @@
++Can the fp-gha-apply-<env> role create, change or delete an API that is not named fp-*-<env>?
++Can a caller of POST /uploads write outside incoming/, exceed 10 MB, or use a content type outside the allowlist?
++Which permission needed by terraform apply or destroy for infra/envs/dev is missing from infra/bootstrap/iam_apply.tf?
++What is the worst-case cost of an anonymous flood at the configured throttle, and is it acceptable for a dev account on the Free plan?
++Are any of the new checkov skips hiding a real problem?
+diff --git a/infra/bootstrap/iam_apply.tf b/infra/bootstrap/iam_apply.tf
+index cbe608d..dc8c8d0 100644
+--- a/infra/bootstrap/iam_apply.tf
++++ b/infra/bootstrap/iam_apply.tf
+@@ -1,7 +1,6 @@
+ # Permissions for the CI apply roles, one per environment (SPEC section 3 rows 9-10).
+ # Rules: list actions one by one (no "service:*"), manage resources but never read app data,
+ # and only touch resources named fp-*-<env>. Widen only through a SPEC change + Critic review.
+-# API Gateway permissions are deliberately absent until SPEC Q-2 is decided.
+ 
+ locals {
+   p    = var.project
+@@ -123,6 +122,50 @@ data "aws_iam_policy_document" "apply" {
+     resources = ["arn:aws:lambda:*:${local.acct}:event-source-mapping:*"]
+   }
+ 
++  # API ids are random, so the API itself is matched by name. IAM has no name condition for the parts
++  # inside an API (routes, integrations, stages) or for tags: those statements are limited by path only.
++  statement {
++    sid       = "CreateHttpApis"
++    actions   = ["apigateway:POST"]
++    resources = ["arn:aws:apigateway:*::/apis"]
++    condition {
++      test     = "StringLike"
++      variable = "apigateway:Request/ApiName"
++      values   = ["${local.p}-*-${each.key}"]
++    }
++  }
++
++  statement {
++    sid       = "ChangeOwnHttpApis"
++    actions   = ["apigateway:PATCH", "apigateway:DELETE"]
++    resources = ["arn:aws:apigateway:*::/apis/*"]
++    condition {
++      test     = "StringLike"
++      variable = "apigateway:Resource/ApiName"
++      values   = ["${local.p}-*-${each.key}"]
++    }
++  }
++
++  statement {
++    sid     = "HttpApiParts"
++    actions = ["apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
++    resources = [
++      for part in ["routes", "integrations", "stages"] : "arn:aws:apigateway:*::/apis/*/${part}*"
++    ]
++  }
++
++  statement {
++    sid       = "ReadHttpApis"
++    actions   = ["apigateway:GET"]
++    resources = ["arn:aws:apigateway:*::/apis", "arn:aws:apigateway:*::/apis/*", "arn:aws:apigateway:*::/tags/*"]
++  }
++
++  statement {
++    sid       = "TagHttpApis"
++    actions   = ["apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
++    resources = ["arn:aws:apigateway:*::/tags/*"]
++  }
++
+   statement {
+     sid = "SqsQueues"
+     actions = [
+diff --git a/infra/bootstrap/tests/iam.tftest.hcl b/infra/bootstrap/tests/iam.tftest.hcl
+index 39b62a7..1667557 100644
+--- a/infra/bootstrap/tests/iam.tftest.hcl
++++ b/infra/bootstrap/tests/iam.tftest.hcl
+@@ -126,6 +126,16 @@ run "apply_role" {
+     error_message = "Row 9: event source mappings only for our own functions."
+   }
+ 
++  assert {
++    condition = alltrue([
++      for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement :
++      length(setintersection(toset(flatten([s.Resource])), toset(["arn:aws:apigateway:*::/apis", "arn:aws:apigateway:*::/apis/*"]))) == 0 ||
++      try(values(s.Condition.StringLike)[0], "") == "fp-*-dev"
++      if s.Effect == "Allow" && flatten([try(s.Action, [])]) != ["apigateway:GET"]
++    ])
++    error_message = "Row 9: CI may create, change or delete only APIs named fp-*-<env>."
++  }
++
+   assert {
+     condition = length([
+       for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s
+diff --git a/infra/envs/dev/.terraform.lock.hcl b/infra/envs/dev/.terraform.lock.hcl
+index 548be1e..98bc251 100644
+--- a/infra/envs/dev/.terraform.lock.hcl
++++ b/infra/envs/dev/.terraform.lock.hcl
+@@ -1,6 +1,27 @@
+ # This file is maintained automatically by "terraform init".
+ # Manual edits may be lost in future updates.
+ 
++provider "registry.terraform.io/hashicorp/archive" {
++  version     = "2.8.1"
++  constraints = "~> 2.8"
++  hashes = [
++    "h1:KfIRyazppfpvRKIW5URe4sIVRPPdcbtt4ddkYd1Bw3Y=",
++    "zh:03de290604114a89fcd45c2e5bc7787d5a1ebfc5f964fb5989306bea7a4c79ec",
++    "zh:0a7d69dc9fbbc48960bc2f04588c8fb1bd92c78a8f306566b7fb17fc4a4f2058",
++    "zh:4df1f3981379c35f1757da957470f7f7724496b57219da3485177cf1647bdf59",
++    "zh:50f0e72ba53bfe6e11b03b7fc899e1f72536354381d302a743a274ae2a3f45f4",
++    "zh:5c4e15a04c98e2a8cafb1cd9632b48ad318051e8462d105b1153006277985c35",
++    "zh:66069e604bcf5c4af0278e15997d9e6bd755c54fb3801d78885838b889729c5f",
++    "zh:78d5eefdd9e494defcb3c68d282b8f96630502cac21d1ea161f53cfe9bb483b3",
++    "zh:979765db3f42601870ab377104ba70befb029547b278337ec4ada980e3582de6",
++    "zh:b165254da774f49945a73fbccc3ef1b63d70ea00a98fa9e14716665ba80ecaad",
++    "zh:c0bb2697b525da9fec4511f569ed2bd2b42f25d5c1f9fa00f8f3645b50cfc2e9",
++    "zh:c48f6695d12df0d0fa5231f7c1b8d518a4feae91a733fdd35a5804af3a303831",
++    "zh:d589954c93f075180c9f4e2ce91780d5edcb56dfd0d3cda8ba08e13c10b52249",
++    "zh:f5792ed06da65d0daf7ca3711f5399ff78c7cb4400afe53fbce9a926fbde4477",
++  ]
++}
++
+ provider "registry.terraform.io/hashicorp/aws" {
+   version     = "6.75.0"
+   constraints = "~> 6.0"
+diff --git a/infra/envs/dev/main.tf b/infra/envs/dev/main.tf
+index 69b3da7..2a3b533 100644
+--- a/infra/envs/dev/main.tf
++++ b/infra/envs/dev/main.tf
+@@ -1,11 +1,32 @@
+ # Dev environment composition. Modules are added milestone by milestone (SPEC section 7):
+-#   M1: module "storage" (upload bucket) + module "api" (presign)
+ #   M2: module "queue" (SQS + DLQ) + module "worker" + module "results"
+ #   M3: module "alerts" (DLQ alarm, SNS)
+-# Empty on purpose: `terraform validate` and CI gates run green before M1 starts.
+ 
+ data "aws_caller_identity" "current" {}
+ 
+ locals {
+   account_id = data.aws_caller_identity.current.account_id
++
++  # Created by infra/bootstrap. CI may only create roles that carry it (SPEC section 3 row 10).
++  boundary_arn = "arn:aws:iam::${local.account_id}:policy/${var.project}-workload-boundary"
++}
++
++module "storage" {
++  source        = "../../modules/storage"
++  project       = var.project
++  env           = var.env
++  account_id    = local.account_id
++  force_destroy = true # dev files are throwaway, so destroy + apply works without manual steps (AC-9)
++}
++
++module "api" {
++  source                   = "../../modules/api"
++  project                  = var.project
++  env                      = var.env
++  region                   = var.region
++  account_id               = local.account_id
++  source_dir               = "${path.root}/../../../app/src"
++  upload_bucket            = module.storage.bucket_name
++  permissions_boundary_arn = local.boundary_arn
++  log_retention_days       = var.log_retention_days
+ }
+diff --git a/infra/envs/dev/outputs.tf b/infra/envs/dev/outputs.tf
+index f358eb6..edf4a44 100644
+--- a/infra/envs/dev/outputs.tf
++++ b/infra/envs/dev/outputs.tf
+@@ -1,3 +1,8 @@
+-output "account_id" {
+-  value = local.account_id
++output "api_url" {
++  description = "Base URL of the upload API."
++  value       = module.api.url
++}
++
++output "upload_bucket" {
++  value = module.storage.bucket_name
+ }
+diff --git a/infra/envs/dev/tests/dev.tftest.hcl b/infra/envs/dev/tests/dev.tftest.hcl
+new file mode 100644
+index 0000000..fa691eb
+--- /dev/null
++++ b/infra/envs/dev/tests/dev.tftest.hcl
+@@ -0,0 +1,95 @@
++# M1 rules from SPEC.md, checked on the plan. Runs offline with fake credentials.
++#   terraform -chdir=infra/envs/dev test
++
++provider "aws" {
++  region                      = "eu-west-3"
++  access_key                  = "fake"
++  secret_key                  = "fake"
++  skip_credentials_validation = true
++  skip_requesting_account_id  = true
++  skip_metadata_api_check     = true
++}
++
++override_data {
++  target = data.aws_caller_identity.current
++  values = { account_id = "111111111111" }
++}
++
++variables {
++  project            = "fp"
++  env                = "dev"
++  region             = "eu-west-3"
++  log_retention_days = 14
++}
++
++run "storage" {
++  command = plan
++  module {
++    source = "../../modules/storage"
++  }
++  variables {
++    account_id = "111111111111"
++  }
++
++  assert {
++    condition = alltrue([
++      aws_s3_bucket_public_access_block.uploads.block_public_acls,
++      aws_s3_bucket_public_access_block.uploads.block_public_policy,
++      aws_s3_bucket_public_access_block.uploads.ignore_public_acls,
++      aws_s3_bucket_public_access_block.uploads.restrict_public_buckets,
++    ])
++    error_message = "AC-3: the upload bucket must block all public access."
++  }
++
++  assert {
++    condition     = one(one(aws_s3_bucket_server_side_encryption_configuration.uploads.rule).apply_server_side_encryption_by_default).sse_algorithm == "AES256"
++    error_message = "AC-3: the upload bucket must have default encryption."
++  }
++
++  assert {
++    condition     = one(aws_s3_bucket_lifecycle_configuration.uploads.rule[0].expiration).days == 7
++    error_message = "C-7: uploads expire after 7 days."
++  }
++}
++
++run "api" {
++  command = plan
++  module {
++    source = "../../modules/api"
++  }
++  variables {
++    account_id               = "111111111111"
++    source_dir               = "../../../app/src"
++    upload_bucket            = "fp-uploads-111111111111-dev"
++    permissions_boundary_arn = "arn:aws:iam::111111111111:policy/fp-workload-boundary"
++  }
++
++  assert {
++    condition     = toset(flatten([for s in jsondecode(aws_iam_role_policy.api.policy).Statement : s.Action])) == toset(["s3:PutObject", "logs:CreateLogStream", "logs:PutLogEvents"])
++    error_message = "Section 3 rows 1 and 4: fp-api may only presign uploads and write its logs."
++  }
++
++  assert {
++    condition     = aws_iam_role.api.permissions_boundary == var.permissions_boundary_arn && aws_iam_role.api.path == "/fp-workloads/"
++    error_message = "Section 3 row 10: the role needs the workload boundary and path."
++  }
++
++  assert {
++    condition     = aws_cloudwatch_log_group.api.retention_in_days == 14
++    error_message = "C-2: log retention must follow log_retention_days."
++  }
++
++  assert {
++    condition     = one(aws_apigatewayv2_stage.default.default_route_settings).throttling_rate_limit <= 5
++    error_message = "The public API must stay throttled."
++  }
++}
++
++run "whole_environment" {
++  command = plan
++
++  assert {
++    condition     = output.upload_bucket == "fp-uploads-111111111111-dev"
++    error_message = "Section 2: bucket name is fp-uploads-<account>-<env>."
++  }
++}
+diff --git a/infra/envs/dev/variables.tf b/infra/envs/dev/variables.tf
+index 74fd050..44d281e 100644
+--- a/infra/envs/dev/variables.tf
++++ b/infra/envs/dev/variables.tf
+@@ -13,8 +13,6 @@ variable "region" {
+   default = "eu-west-3"
+ }
+ 
+-# Wired into modules from M1 (SPEC C-2).
+-# tflint-ignore: terraform_unused_declarations
+ variable "log_retention_days" {
+   description = "SPEC C-2: 7 to 14 days, never infinite."
+   type        = number
+@@ -25,11 +23,3 @@ variable "log_retention_days" {
+     error_message = "SPEC C-2: log retention must be between 7 and 14 days."
+   }
+ }
+-
+-# Wired into modules from M1 (SPEC section 3 row 10).
+-# tflint-ignore: terraform_unused_declarations
+-variable "workload_boundary_arn" {
+-  description = "Output workload_boundary_arn from infra/bootstrap. Every IAM role here must use it (SPEC section 3 row 10)."
+-  type        = string
+-  default     = ""
+-}
+diff --git a/infra/envs/dev/versions.tf b/infra/envs/dev/versions.tf
+index 1fb4046..24cd170 100644
+--- a/infra/envs/dev/versions.tf
++++ b/infra/envs/dev/versions.tf
+@@ -2,6 +2,10 @@ terraform {
+   required_version = ">= 1.10.0"
+ 
+   required_providers {
++    archive = {
++      source  = "hashicorp/archive"
++      version = "~> 2.8"
++    }
+     aws = {
+       source  = "hashicorp/aws"
+       version = "~> 6.0"
+diff --git a/infra/modules/README.md b/infra/modules/README.md
+index ac47b1c..bc429e9 100644
+--- a/infra/modules/README.md
++++ b/infra/modules/README.md
+@@ -8,8 +8,8 @@ Every module that creates a log group takes `log_retention_days` (SPEC C-2).
+ 
+ | Module | Milestone | Creates |
+ |---|---|---|
+-| `storage` | M1 | upload bucket (public access block, encryption, `incoming/` 7-day expiry) |
+-| `api` | M1/M3 | `fp-api` Lambda (presigned POST + read), its role and log group |
++| `storage` | M1 | upload bucket (public access block, encryption, `incoming/` 7-day expiry, TLS-only) |
++| `api` | M1/M3 | HTTP API with throttling, `fp-api` Lambda (presigned POST; read in M3), its role and log group |
+ | `queue` | M2 | `fp-jobs` + DLQ (maxReceiveCount 3), queue policy for S3 notifications |
+ | `worker` | M2 | `fp-worker` Lambda, event source mapping, role, log group |
+ | `results` | M2 | `fp-results` DynamoDB table (on-demand) |
+diff --git a/infra/modules/api/main.tf b/infra/modules/api/main.tf
+new file mode 100644
+index 0000000..8bd3960
+--- /dev/null
++++ b/infra/modules/api/main.tf
+@@ -0,0 +1,114 @@
++# Public upload API: HTTP API -> Lambda "fp-api" -> presigned S3 POST (SPEC section 2, C-3).
++locals {
++  name = "${var.project}-api-${var.env}"
++}
++
++data "archive_file" "code" {
++  type             = "zip"
++  source_dir       = var.source_dir
++  output_path      = "${path.root}/.terraform/${local.name}.zip"
++  output_file_mode = "0644" # same zip on every machine, so the plan shows no fake code change
++  excludes         = ["**/__pycache__/**"]
++}
++
++resource "aws_cloudwatch_log_group" "api" {
++  name              = "/aws/lambda/${local.name}"
++  retention_in_days = var.log_retention_days
++}
++
++# ---------- role: SPEC section 3 rows 1 and 4, nothing else ----------
++resource "aws_iam_role" "api" {
++  name                 = local.name
++  path                 = "/${var.project}-workloads/"
++  permissions_boundary = var.permissions_boundary_arn
++  assume_role_policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Effect    = "Allow"
++      Principal = { Service = "lambda.amazonaws.com" }
++      Action    = "sts:AssumeRole"
++    }]
++  })
++}
++
++resource "aws_iam_role_policy" "api" {
++  name = "presign-and-log"
++  role = aws_iam_role.api.id
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [
++      {
++        Sid      = "PresignUploads"
++        Effect   = "Allow"
++        Action   = "s3:PutObject"
++        Resource = "arn:aws:s3:::${var.upload_bucket}/incoming/*"
++      },
++      {
++        Sid      = "WriteOwnLogs"
++        Effect   = "Allow"
++        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
++        Resource = "arn:aws:logs:${var.region}:${var.account_id}:log-group:/aws/lambda/${local.name}:*"
++      }
++    ]
++  })
++}
++
++resource "aws_lambda_function" "api" {
++  #checkov:skip=CKV_AWS_116:Called synchronously by API Gateway. A dead-letter queue only applies to async calls.
++  function_name    = local.name
++  role             = aws_iam_role.api.arn
++  runtime          = "python3.12"
++  architectures    = ["arm64"]
++  handler          = "fp.api.handler"
++  filename         = data.archive_file.code.output_path
++  source_code_hash = data.archive_file.code.output_base64sha256
++  memory_size      = 256
++  timeout          = 10
++
++  environment {
++    variables = { UPLOAD_BUCKET = var.upload_bucket }
++  }
++
++  depends_on = [aws_cloudwatch_log_group.api, aws_iam_role_policy.api]
++}
++
++# ---------- HTTP API ----------
++resource "aws_apigatewayv2_api" "api" {
++  name          = local.name
++  protocol_type = "HTTP"
++}
++
++resource "aws_apigatewayv2_integration" "api" {
++  api_id                 = aws_apigatewayv2_api.api.id
++  integration_type       = "AWS_PROXY"
++  integration_uri        = aws_lambda_function.api.invoke_arn
++  payload_format_version = "2.0"
++}
++
++resource "aws_apigatewayv2_route" "create_upload" {
++  #checkov:skip=CKV_AWS_309:Public by design: user accounts are a non-goal (SPEC section 1). The throttle below limits abuse.
++  api_id    = aws_apigatewayv2_api.api.id
++  route_key = "POST /uploads"
++  target    = "integrations/${aws_apigatewayv2_integration.api.id}"
++}
++
++resource "aws_apigatewayv2_stage" "default" {
++  #checkov:skip=CKV_AWS_76:Access logs need account-wide log-delivery permissions for CI. The Lambda logs each upload instead.
++  api_id      = aws_apigatewayv2_api.api.id
++  name        = "$default"
++  auto_deploy = true
++
++  # Cost guard: the API is public, so extra requests get HTTP 429 before they reach Lambda.
++  default_route_settings {
++    throttling_rate_limit  = var.requests_per_second
++    throttling_burst_limit = var.request_burst
++  }
++}
++
++resource "aws_lambda_permission" "api_gateway" {
++  statement_id  = "AllowHttpApi"
++  action        = "lambda:InvokeFunction"
++  function_name = aws_lambda_function.api.function_name
++  principal     = "apigateway.amazonaws.com"
++  source_arn    = "${aws_apigatewayv2_api.api.execution_arn}/*/POST/uploads"
++}
+diff --git a/infra/modules/api/outputs.tf b/infra/modules/api/outputs.tf
+new file mode 100644
+index 0000000..21325d0
+--- /dev/null
++++ b/infra/modules/api/outputs.tf
+@@ -0,0 +1,4 @@
++output "url" {
++  description = "Base URL of the HTTP API."
++  value       = aws_apigatewayv2_api.api.api_endpoint
++}
+diff --git a/infra/modules/api/variables.tf b/infra/modules/api/variables.tf
+new file mode 100644
+index 0000000..5cb786a
+--- /dev/null
++++ b/infra/modules/api/variables.tf
+@@ -0,0 +1,47 @@
++variable "project" {
++  type = string
++}
++
++variable "env" {
++  type = string
++}
++
++variable "region" {
++  type = string
++}
++
++variable "account_id" {
++  type = string
++}
++
++variable "source_dir" {
++  description = "Folder that becomes the Lambda zip (app/src)."
++  type        = string
++}
++
++variable "upload_bucket" {
++  description = "Name of the bucket that presigned POSTs write to."
++  type        = string
++}
++
++variable "permissions_boundary_arn" {
++  description = "Required on every role CI creates (SPEC section 3 row 10)."
++  type        = string
++}
++
++variable "log_retention_days" {
++  description = "SPEC C-2."
++  type        = number
++}
++
++variable "requests_per_second" {
++  description = "Steady request limit for the whole API."
++  type        = number
++  default     = 1
++}
++
++variable "request_burst" {
++  description = "Short burst allowed above the steady limit."
++  type        = number
++  default     = 5
++}
+diff --git a/infra/modules/api/versions.tf b/infra/modules/api/versions.tf
+new file mode 100644
+index 0000000..6ca83f7
+--- /dev/null
++++ b/infra/modules/api/versions.tf
+@@ -0,0 +1,14 @@
++terraform {
++  required_version = ">= 1.10.0"
++
++  required_providers {
++    archive = {
++      source  = "hashicorp/archive"
++      version = "~> 2.8"
++    }
++    aws = {
++      source  = "hashicorp/aws"
++      version = "~> 6.0"
++    }
++  }
++}
+diff --git a/infra/modules/storage/main.tf b/infra/modules/storage/main.tf
+new file mode 100644
+index 0000000..fd44fff
+--- /dev/null
++++ b/infra/modules/storage/main.tf
+@@ -0,0 +1,70 @@
++# Upload bucket (SPEC C-7, AC-3). Files arrive only through presigned POSTs and expire after 7 days.
++resource "aws_s3_bucket" "uploads" {
++  #checkov:skip=CKV_AWS_21:Versioning would keep hidden copies of short-lived uploads past the 7-day expiry (SPEC C-7).
++  bucket        = "${var.project}-uploads-${var.account_id}-${var.env}"
++  force_destroy = var.force_destroy
++}
++
++resource "aws_s3_bucket_ownership_controls" "uploads" {
++  bucket = aws_s3_bucket.uploads.id
++  rule {
++    object_ownership = "BucketOwnerEnforced"
++  }
++}
++
++resource "aws_s3_bucket_public_access_block" "uploads" {
++  bucket                  = aws_s3_bucket.uploads.id
++  block_public_acls       = true
++  block_public_policy     = true
++  ignore_public_acls      = true
++  restrict_public_buckets = true
++}
++
++resource "aws_s3_bucket_server_side_encryption_configuration" "uploads" {
++  bucket = aws_s3_bucket.uploads.id
++  rule {
++    apply_server_side_encryption_by_default {
++      sse_algorithm = "AES256"
++    }
++  }
++}
++
++resource "aws_s3_bucket_lifecycle_configuration" "uploads" {
++  bucket = aws_s3_bucket.uploads.id
++
++  rule {
++    id     = "expire-incoming"
++    status = "Enabled"
++    filter {
++      prefix = "incoming/"
++    }
++    expiration {
++      days = var.expire_days
++    }
++  }
++
++  rule {
++    id     = "clean-unfinished-uploads"
++    status = "Enabled"
++    filter {}
++    abort_incomplete_multipart_upload {
++      days_after_initiation = 1
++    }
++  }
++}
++
++resource "aws_s3_bucket_policy" "uploads" {
++  bucket = aws_s3_bucket.uploads.id
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Sid       = "DenyInsecureTransport"
++      Effect    = "Deny"
++      Principal = "*"
++      Action    = "s3:*"
++      Resource  = ["arn:aws:s3:::${aws_s3_bucket.uploads.bucket}", "arn:aws:s3:::${aws_s3_bucket.uploads.bucket}/*"]
++      Condition = { Bool = { "aws:SecureTransport" = "false" } }
++    }]
++  })
++  depends_on = [aws_s3_bucket_public_access_block.uploads]
++}
+diff --git a/infra/modules/storage/outputs.tf b/infra/modules/storage/outputs.tf
+new file mode 100644
+index 0000000..33b4c3f
+--- /dev/null
++++ b/infra/modules/storage/outputs.tf
+@@ -0,0 +1,3 @@
++output "bucket_name" {
++  value = aws_s3_bucket.uploads.bucket
++}
+diff --git a/infra/modules/storage/variables.tf b/infra/modules/storage/variables.tf
+new file mode 100644
+index 0000000..6e3de85
+--- /dev/null
++++ b/infra/modules/storage/variables.tf
+@@ -0,0 +1,24 @@
++variable "project" {
++  type = string
++}
++
++variable "env" {
++  type = string
++}
++
++variable "account_id" {
++  description = "Part of the bucket name, because bucket names are global."
++  type        = string
++}
++
++variable "expire_days" {
++  description = "Uploaded files are deleted after this many days (SPEC C-7)."
++  type        = number
++  default     = 7
++}
++
++variable "force_destroy" {
++  description = "Let terraform destroy delete a bucket that still holds files. Only for throwaway environments (AC-9)."
++  type        = bool
++  default     = false
++}
+diff --git a/infra/modules/storage/versions.tf b/infra/modules/storage/versions.tf
+new file mode 100644
+index 0000000..691becc
+--- /dev/null
++++ b/infra/modules/storage/versions.tf
+@@ -0,0 +1,10 @@
++terraform {
++  required_version = ">= 1.10.0"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "~> 6.0"
++    }
++  }
++}
+diff --git a/scripts/smoke_upload.py b/scripts/smoke_upload.py
+new file mode 100644
+index 0000000..ca9d439
+--- /dev/null
++++ b/scripts/smoke_upload.py
+@@ -0,0 +1,59 @@
++"""Live check of SPEC AC-4: S3 accepts a good upload and rejects a wrong type or an oversized file.
++
++Usage: python scripts/smoke_upload.py https://<api-id>.execute-api.eu-west-3.amazonaws.com
++"""
++
++import json
++import sys
++import time
++
++import urllib3
++
++TOO_BIG = 10 * 1024 * 1024 + 1
++http = urllib3.PoolManager()
++
++
++def ask_for_upload(api_url: str, content_type: str):
++    """Call the API, waiting out the throttle (1 request per second)."""
++    time.sleep(1.5)
++    body = json.dumps({"content_type": content_type})
++    response = http.request(
++        "POST", f"{api_url}/uploads", body=body, headers={"content-type": "application/json"}
++    )
++    return response.status, json.loads(response.data)
++
++
++def send_file(api_url: str, data: bytes, content_type: str = "text/csv") -> int:
++    """Ask for a text/csv link, then upload data while claiming content_type. Return the S3 status."""
++    status, answer = ask_for_upload(api_url, "text/csv")
++    if status != 201:
++        raise SystemExit(f"FAIL  API answered {status}: {answer}")
++    fields = {**answer["upload"]["fields"], "Content-Type": content_type}
++    fields["file"] = ("test.csv", data, content_type)
++    return http.request("POST", answer["upload"]["url"], fields=fields).status
++
++
++def good_upload(api_url: str) -> int:
++    """A brand-new IAM role can need a few seconds before S3 accepts it, so retry a 403."""
++    for _ in range(10):
++        status = send_file(api_url, b"a,b\n1,2\n")
++        if status != 403:
++            break
++        time.sleep(5)
++    return status
++
++
++def main(api_url: str) -> int:
++    checks = [
++        ("good file is accepted", good_upload(api_url), 204),
++        ("wrong type is rejected by S3", send_file(api_url, b"x", "image/png"), 403),
++        ("file over 10 MB is rejected by S3", send_file(api_url, b"x" * TOO_BIG), 400),
++        ("type outside the allowlist gets no link", ask_for_upload(api_url, "text/html")[0], 400),
++    ]
++    for name, got, expected in checks:
++        print(f"{'PASS' if got == expected else 'FAIL'}  {name} (HTTP {got}, expected {expected})")
++    return 0 if all(got == expected for _, got, expected in checks) else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv[1].rstrip("/")))
+
+=== TERRAFORM PLAN (raw) ===
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+
+Terraform will perform the following actions:
+
+  # module.api.aws_apigatewayv2_api.api will be created
+  + resource "aws_apigatewayv2_api" "api" {
+      + api_endpoint                 = (known after apply)
+      + api_key_selection_expression = "$request.header.x-api-key"
+      + arn                          = (known after apply)
+      + execution_arn                = (known after apply)
+      + id                           = (known after apply)
+      + ip_address_type              = (known after apply)
+      + name                         = "fp-api-dev"
+      + protocol_type                = "HTTP"
+      + region                       = "eu-west-3"
+      + route_selection_expression   = "$request.method $request.path"
+      + tags_all                     = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+    }
+
+  # module.api.aws_apigatewayv2_integration.api will be created
+  + resource "aws_apigatewayv2_integration" "api" {
+      + api_id                                    = (known after apply)
+      + connection_type                           = "INTERNET"
+      + id                                        = (known after apply)
+      + integration_response_selection_expression = (known after apply)
+      + integration_type                          = "AWS_PROXY"
+      + integration_uri                           = (known after apply)
+      + payload_format_version                    = "2.0"
+      + region                                    = "eu-west-3"
+      + timeout_milliseconds                      = (known after apply)
+    }
+
+  # module.api.aws_apigatewayv2_route.create_upload will be created
+  + resource "aws_apigatewayv2_route" "create_upload" {
+      + api_id             = (known after apply)
+      + api_key_required   = false
+      + authorization_type = "NONE"
+      + id                 = (known after apply)
+      + region             = "eu-west-3"
+      + route_key          = "POST /uploads"
+      + target             = (known after apply)
+    }
+
+  # module.api.aws_apigatewayv2_stage.default will be created
+  + resource "aws_apigatewayv2_stage" "default" {
+      + api_id        = (known after apply)
+      + arn           = (known after apply)
+      + auto_deploy   = true
+      + deployment_id = (known after apply)
+      + execution_arn = (known after apply)
+      + id            = (known after apply)
+      + invoke_url    = (known after apply)
+      + name          = "$default"
+      + region        = "eu-west-3"
+      + tags_all      = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+
+      + default_route_settings {
+          + data_trace_enabled       = false
+          + detailed_metrics_enabled = false
+          + logging_level            = (known after apply)
+          + throttling_burst_limit   = 5
+          + throttling_rate_limit    = 1
+        }
+    }
+
+  # module.api.aws_cloudwatch_log_group.api will be created
+  + resource "aws_cloudwatch_log_group" "api" {
+      + arn                         = (known after apply)
+      + deletion_protection_enabled = (known after apply)
+      + id                          = (known after apply)
+      + log_group_class             = (known after apply)
+      + name                        = "/aws/lambda/fp-api-dev"
+      + name_prefix                 = (known after apply)
+      + region                      = "eu-west-3"
+      + retention_in_days           = 14
+      + skip_destroy                = false
+      + tags_all                    = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+    }
+
+  # module.api.aws_iam_role.api will be created
+  + resource "aws_iam_role" "api" {
+      + arn                   = (known after apply)
+      + assume_role_policy    = jsonencode(
+            {
+              + Statement = [
+                  + {
+                      + Action    = "sts:AssumeRole"
+                      + Effect    = "Allow"
+                      + Principal = {
+                          + Service = "lambda.amazonaws.com"
+                        }
+                    },
+                ]
+              + Version   = "2012-10-17"
+            }
+        )
+      + create_date           = (known after apply)
+      + force_detach_policies = false
+      + id                    = (known after apply)
+      + managed_policy_arns   = (known after apply)
+      + max_session_duration  = 3600
+      + name                  = "fp-api-dev"
+      + name_prefix           = (known after apply)
+      + path                  = "/fp-workloads/"
+      + permissions_boundary  = "arn:aws:iam::291197650346:policy/fp-workload-boundary"
+      + tags_all              = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + unique_id             = (known after apply)
+
+      + inline_policy (known after apply)
+    }
+
+  # module.api.aws_iam_role_policy.api will be created
+  + resource "aws_iam_role_policy" "api" {
+      + id          = (known after apply)
+      + name        = "presign-and-log"
+      + name_prefix = (known after apply)
+      + policy      = jsonencode(
+            {
+              + Statement = [
+                  + {
+                      + Action   = "s3:PutObject"
+                      + Effect   = "Allow"
+                      + Resource = "arn:aws:s3:::fp-uploads-291197650346-dev/incoming/*"
+                      + Sid      = "PresignUploads"
+                    },
+                  + {
+                      + Action   = [
+                          + "logs:CreateLogStream",
+                          + "logs:PutLogEvents",
+                        ]
+                      + Effect   = "Allow"
+                      + Resource = "arn:aws:logs:eu-west-3:291197650346:log-group:/aws/lambda/fp-api-dev:*"
+                      + Sid      = "WriteOwnLogs"
+                    },
+                ]
+              + Version   = "2012-10-17"
+            }
+        )
+      + role        = (known after apply)
+    }
+
+  # module.api.aws_lambda_function.api will be created
+  + resource "aws_lambda_function" "api" {
+      + architectures                  = [
+          + "arm64",
+        ]
+      + arn                            = (known after apply)
+      + code_sha256                    = (known after apply)
+      + filename                       = "./.terraform/fp-api-dev.zip"
+      + function_name                  = "fp-api-dev"
+      + handler                        = "fp.api.handler"
+      + id                             = (known after apply)
+      + invoke_arn                     = (known after apply)
+      + last_modified                  = (known after apply)
+      + memory_size                    = 256
+      + package_type                   = "Zip"
+      + publish                        = false
+      + qualified_arn                  = (known after apply)
+      + qualified_invoke_arn           = (known after apply)
+      + region                         = "eu-west-3"
+      + reserved_concurrent_executions = -1
+      + response_streaming_invoke_arn  = (known after apply)
+      + role                           = (known after apply)
+      + runtime                        = "python3.12"
+      + signing_job_arn                = (known after apply)
+      + signing_profile_version_arn    = (known after apply)
+      + skip_destroy                   = false
+      + source_code_hash               = "JBg1G1gZOQEUPsi4sAZVSqBguVJkGA5evWCmtQ0BrcA="
+      + source_code_size               = (known after apply)
+      + tags_all                       = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + timeout                        = 10
+      + version                        = (known after apply)
+
+      + environment {
+          + variables = {
+              + "UPLOAD_BUCKET" = "fp-uploads-291197650346-dev"
+            }
+        }
+
+      + ephemeral_storage (known after apply)
+
+      + logging_config (known after apply)
+
+      + tracing_config (known after apply)
+    }
+
+  # module.api.aws_lambda_permission.api_gateway will be created
+  + resource "aws_lambda_permission" "api_gateway" {
+      + action              = "lambda:InvokeFunction"
+      + function_name       = "fp-api-dev"
+      + id                  = (known after apply)
+      + principal           = "apigateway.amazonaws.com"
+      + region              = "eu-west-3"
+      + source_arn          = (known after apply)
+      + statement_id        = "AllowHttpApi"
+      + statement_id_prefix = (known after apply)
+    }
+
+  # module.storage.aws_s3_bucket.uploads will be created
+  + resource "aws_s3_bucket" "uploads" {
+      + acceleration_status         = (known after apply)
+      + acl                         = (known after apply)
+      + arn                         = (known after apply)
+      + bucket                      = "fp-uploads-291197650346-dev"
+      + bucket_domain_name          = (known after apply)
+      + bucket_namespace            = (known after apply)
+      + bucket_prefix               = (known after apply)
+      + bucket_region               = (known after apply)
+      + bucket_regional_domain_name = (known after apply)
+      + force_destroy               = true
+      + hosted_zone_id              = (known after apply)
+      + id                          = (known after apply)
+      + object_lock_enabled         = (known after apply)
+      + policy                      = (known after apply)
+      + region                      = "eu-west-3"
+      + request_payer               = (known after apply)
+      + tags_all                    = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + website_domain              = (known after apply)
+      + website_endpoint            = (known after apply)
+
+      + cors_rule (known after apply)
+
+      + grant (known after apply)
+
+      + lifecycle_rule (known after apply)
+
+      + logging (known after apply)
+
+      + object_lock_configuration (known after apply)
+
+      + replication_configuration (known after apply)
+
+      + server_side_encryption_configuration (known after apply)
+
+      + versioning (known after apply)
+
+      + website (known after apply)
+    }
+
+  # module.storage.aws_s3_bucket_lifecycle_configuration.uploads will be created
+  + resource "aws_s3_bucket_lifecycle_configuration" "uploads" {
+      + bucket                                 = (known after apply)
+      + expected_bucket_owner                  = (known after apply)
+      + id                                     = (known after apply)
+      + region                                 = "eu-west-3"
+      + transition_default_minimum_object_size = "all_storage_classes_128K"
+
+      + rule {
+          + id     = "expire-incoming"
+          + status = "Enabled"
+            # (1 unchanged attribute hidden)
+
+          + expiration {
+              + days                         = 7
+              + expired_object_delete_marker = false
+            }
+
+          + filter {
+              + prefix = "incoming/"
+            }
+        }
+      + rule {
+          + id     = "clean-unfinished-uploads"
+          + status = "Enabled"
+            # (1 unchanged attribute hidden)
+
+          + abort_incomplete_multipart_upload {
+              + days_after_initiation = 1
+            }
+
+          + filter {
+                # (1 unchanged attribute hidden)
+            }
+        }
+    }
+
+  # module.storage.aws_s3_bucket_ownership_controls.uploads will be created
+  + resource "aws_s3_bucket_ownership_controls" "uploads" {
+      + bucket = (known after apply)
+      + id     = (known after apply)
+      + region = "eu-west-3"
+
+      + rule {
+          + object_ownership = "BucketOwnerEnforced"
+        }
+    }
+
+  # module.storage.aws_s3_bucket_policy.uploads will be created
+  + resource "aws_s3_bucket_policy" "uploads" {
+      + bucket = (known after apply)
+      + id     = (known after apply)
+      + policy = jsonencode(
+            {
+              + Statement = [
+                  + {
+                      + Action    = "s3:*"
+                      + Condition = {
+                          + Bool = {
+                              + "aws:SecureTransport" = "false"
+                            }
+                        }
+                      + Effect    = "Deny"
+                      + Principal = "*"
+                      + Resource  = [
+                          + "arn:aws:s3:::fp-uploads-291197650346-dev",
+                          + "arn:aws:s3:::fp-uploads-291197650346-dev/*",
+                        ]
+                      + Sid       = "DenyInsecureTransport"
+                    },
+                ]
+              + Version   = "2012-10-17"
+            }
+        )
+      + region = "eu-west-3"
+    }
+
+  # module.storage.aws_s3_bucket_public_access_block.uploads will be created
+  + resource "aws_s3_bucket_public_access_block" "uploads" {
+      + block_public_acls       = true
+      + block_public_policy     = true
+      + bucket                  = (known after apply)
+      + id                      = (known after apply)
+      + ignore_public_acls      = true
+      + region                  = "eu-west-3"
+      + restrict_public_buckets = true
+    }
+
+  # module.storage.aws_s3_bucket_server_side_encryption_configuration.uploads will be created
+  + resource "aws_s3_bucket_server_side_encryption_configuration" "uploads" {
+      + bucket = (known after apply)
+      + id     = (known after apply)
+      + region = "eu-west-3"
+
+      + rule {
+          + blocked_encryption_types = (known after apply)
+          + bucket_key_enabled       = (known after apply)
+
+          + apply_server_side_encryption_by_default {
+              + kms_master_key_id = (known after apply)
+              + sse_algorithm     = "AES256"
+            }
+        }
+    }
+
+Plan: 15 to add, 0 to change, 0 to destroy.
+
+Changes to Outputs:
+  + api_url       = (known after apply)
+  + upload_bucket = "fp-uploads-291197650346-dev"
+
+=== SCANNER OUTPUT (raw: checkov --config-file .checkov.yaml) ===
+terraform scan results:
+
+Passed checks: 99, Failed checks: 0, Skipped checks: 4
+
+
+
+=== OPEN QUESTIONS ===
+1. Can the fp-gha-apply-<env> role create, change or delete an API that is not named fp-*-<env>?
+2. Can a caller of POST /uploads write outside incoming/, exceed 10 MB, or use a content type outside the allowlist?
+3. Which permission needed by terraform apply or destroy for infra/envs/dev is missing from infra/bootstrap/iam_apply.tf?
+4. What is the worst-case cost of an anonymous flood at the configured throttle, and is it acceptable for a dev account on the Free plan?
+5. Are any of the new checkov skips hiding a real problem?

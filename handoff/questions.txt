@@ -1,0 +1,5 @@
+Can the fp-gha-apply-<env> role create, change or delete an API that is not named fp-*-<env>?
+Can a caller of POST /uploads write outside incoming/, exceed 10 MB, or use a content type outside the allowlist?
+Which permission needed by terraform apply or destroy for infra/envs/dev is missing from infra/bootstrap/iam_apply.tf?
+What is the worst-case cost of an anonymous flood at the configured throttle, and is it acceptable for a dev account on the Free plan?
+Are any of the new checkov skips hiding a real problem?

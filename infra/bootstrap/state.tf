@@ -6,6 +6,7 @@ locals {
 }
 
 resource "aws_s3_bucket" "state" {
+  #checkov:skip=CKV2_AWS_62:Nothing reacts to state files.
   bucket = local.state_bucket
 
   lifecycle {

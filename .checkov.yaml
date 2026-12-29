@@ -11,4 +11,6 @@ skip-check:
   - CKV_AWS_18    # S3 access logging: needs a second bucket, out of scope for dev
   - CKV_AWS_158   # CloudWatch Logs KMS: KMS key cost/complexity not required by SPEC
   - CKV_AWS_145   # S3 KMS: SPEC AC-3 satisfied with SSE-S3 (AES256)
-  - CKV2_AWS_62   # S3 event notifications: state bucket needs none; upload bucket sets them in M1
+  - CKV_AWS_117   # Lambda in a VPC: SPEC C-1 and ADR 0002 keep Lambda outside a VPC
+  - CKV_AWS_272   # Lambda code signing: code only arrives from CI after review and approval
+  - CKV_AWS_50    # X-Ray tracing: planned for M4, needs a SPEC row first

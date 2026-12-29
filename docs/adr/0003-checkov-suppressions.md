@@ -7,8 +7,12 @@ Checkov's AWS defaults target production. Some checks conflict with SPEC or add 
 
 ## Decision (proposed)
 Skip in `.checkov.yaml`: CKV_AWS_338 (conflicts with SPEC C-2), CKV_AWS_144, CKV_AWS_18, CKV_AWS_158,
-CKV_AWS_145 (SSE-S3 satisfies AC-3), CKV2_AWS_62 (state bucket only; upload bucket configures notifications in M1).
+CKV_AWS_145 (SSE-S3 satisfies AC-3).
 Never skip IAM wildcard checks (CKV_AWS_289/290/355), log retention (CKV_AWS_66) or public access block (CKV2_AWS_6).
+
+Added in M1 (2026-12-29, proposed): CKV_AWS_117 (SPEC C-1), CKV_AWS_272, CKV_AWS_50 (X-Ray is M4).
+Single-resource skips sit next to the code they cover, so later resources are still checked: CKV_AWS_21, CKV_AWS_76,
+CKV_AWS_115, CKV_AWS_116, CKV_AWS_173, and CKV2_AWS_62 (moved out of the global list after review R2).
 
 ## Consequences
 Every new skip needs a line in `.checkov.yaml` with its reason and an update to this ADR.

@@ -142,7 +142,7 @@ run "apply_role" {
     condition = toset([
       for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s.Sid
       if s.Effect == "Allow" && anytrue([for a in flatten([try(s.Action, [])]) : startswith(a, "apigateway:") && a != "apigateway:GET"])
-    ]) == toset(["CreateHttpApis", "ChangeOwnHttpApis", "HttpApiParts", "TagHttpApis"])
+    ]) == toset(["CreateHttpApis", "ChangeOwnHttpApis", "HttpApiParts", "TagHttpApis", "TagHttpApiStages"])
     error_message = "Row 9: unexpected API Gateway write permission."
   }
 

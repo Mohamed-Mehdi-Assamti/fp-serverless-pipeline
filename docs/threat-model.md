@@ -1,6 +1,6 @@
-# Threat model (STRIDE) — draft
+# Threat model (STRIDE)
 
-Owner fills this in during M1; the Critic attacks it for missing threats each milestone.
+Updated in every milestone, and attacked for missing threats in every review round.
 
 | # | Component / flow | Threat (STRIDE) | Mitigation | Test / evidence |
 |---|---|---|---|---|

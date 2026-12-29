@@ -38,13 +38,20 @@ def main() -> int:
 
     good = upload(bucket, str(uuid.uuid4()), b"name,amount\nA,1\nB,2\n", "text/csv")
     item = wait_for("AC-5 good file is DONE", lambda: result_with(good, "DONE"), 30)
-    status, answer = call_api(good)
+    status, answer = call_api(f"/uploads/{good}")
     check("API returns the result", status == 200 and answer["sha256"] == item["sha256"])
-    check("API answers 404 for an unknown id", call_api(str(uuid.uuid4())) == (404, {"error": "not_found"}))
+    check(
+        "API answers 404 for an unknown id",
+        call_api(f"/uploads/{uuid.uuid4()}") == (404, {"error": "not_found"}),
+    )
 
     # Only our own steps carry the upload id, so a match proves that this function sent them.
     wait_for("X-Ray shows the steps of the worker", lambda: traces_of(good, "worker"), 120)
-    wait_for("X-Ray shows the steps of the API", lambda: call_api(good) and traces_of(good, "api"), 120)
+    wait_for(
+        "X-Ray shows the steps of the API",
+        lambda: call_api(f"/uploads/{good}") and traces_of(good, "api"),
+        120,
+    )
 
     bad = upload(bucket, str(uuid.uuid4()), b"this is not a picture", "image/png")
     failed = wait_for("disguised file is FAILED", lambda: result_with(bad, "FAILED"), 30)
@@ -101,15 +108,17 @@ def alarm_state() -> str:
     return alarms[0]["StateValue"]
 
 
-def call_api(upload_id: str) -> tuple[int, dict]:
-    """GET /uploads/{id}, signed with the caller's AWS credentials."""
+def call_api(path: str, body: dict | None = None) -> tuple[int, dict]:
+    """GET the path, or POST the body to it, signed with the caller's AWS credentials."""
     apis = session.client("apigatewayv2").get_apis()["Items"]
     base_url = next(api["ApiEndpoint"] for api in apis if api["Name"] == f"fp-api-{ENV}")
-    request = AWSRequest("GET", f"{base_url}/uploads/{upload_id}")
+    data = json.dumps(body).encode() if body else None
+    headers = {"Content-Type": "application/json"}
+    request = AWSRequest("POST" if data else "GET", f"{base_url}{path}", headers, data)
     SigV4Auth(session.get_credentials(), "execute-api", session.region_name).add_auth(request)
     try:
         with urllib.request.urlopen(  # noqa: S310  the address comes from our own AWS account
-            urllib.request.Request(request.url, headers=dict(request.headers)),  # noqa: S310
+            urllib.request.Request(request.url, data=data, headers=dict(request.headers)),  # noqa: S310
             timeout=30,
         ) as answer:
             return answer.status, json.load(answer)

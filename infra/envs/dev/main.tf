@@ -1,5 +1,4 @@
-# Dev environment composition. Modules are added milestone by milestone (SPEC section 7):
-#   M3: module "alerts" (DLQ alarm, SNS)
+# Dev environment composition (SPEC section 2).
 
 data "aws_caller_identity" "current" {}
 
@@ -28,6 +27,7 @@ module "api" {
   account_id               = local.account_id
   source_dir               = "${path.root}/../../../app/src"
   upload_bucket            = module.storage.bucket_name
+  results_table            = module.results.table_name
   permissions_boundary_arn = local.boundary_arn
   log_retention_days       = var.log_retention_days
 }
@@ -61,4 +61,12 @@ module "worker" {
   permissions_boundary_arn = local.boundary_arn
   log_retention_days       = var.log_retention_days
   timeout_seconds          = local.worker_timeout_seconds
+}
+
+module "alerts" {
+  source                 = "../../modules/alerts"
+  project                = var.project
+  env                    = var.env
+  dead_letter_queue_name = module.queue.dead_letter_queue_name
+  alarm_email            = var.alarm_email
 }

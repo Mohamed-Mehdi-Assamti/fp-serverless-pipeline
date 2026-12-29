@@ -1,5 +1,7 @@
 """Live check of the deployed API (SPEC AC-3, AC-4): signed callers only, S3 enforces type, size and key.
 
+Reading a result as a signed caller is checked by check_pipeline.py: CI may not read stored data.
+
 Usage: python scripts/smoke_upload.py https://<api-id>.execute-api.<region>.amazonaws.com
 Needs AWS credentials in the environment. Uses only Python and curl, so CI installs nothing next to them.
 """
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 TOO_BIG = 10 * 1024 * 1024 + 1
 
@@ -73,6 +76,7 @@ def main(api_url: str) -> int:
         ("good file is accepted", good_status, 204),
         ("uploaded file is not public", curl(file_url)[0] if file_url else 0, 403),
         ("unsigned caller gets no link", ask_for_upload(api_url, "text/csv", signed=False)[0], 403),
+        ("unsigned caller reads no result", curl(f"{api_url}/uploads/{uuid.uuid4()}")[0], 403),
         ("type outside the allowlist gets no link", ask_for_upload(api_url, "text/html")[0], 400),
         ("wrong type is rejected", send_file(api_url, b"x", {"Content-Type": "image/png"})[0], 403),
         ("other key is rejected", send_file(api_url, b"x", {"key": "outside/x.csv"})[0], 403),

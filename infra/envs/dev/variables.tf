@@ -23,3 +23,14 @@ variable "log_retention_days" {
     error_message = "SPEC C-2: log retention must be between 7 and 14 days."
   }
 }
+
+variable "alarm_email" {
+  description = "Who gets the alarm mail (SPEC C-4). Never commit it: CI reads the GitHub secret ALARM_EMAIL, a laptop reads terraform.tfvars."
+  type        = string
+  sensitive   = true # keeps it out of plans, which are posted publicly on pull requests
+
+  validation {
+    condition     = can(regex("^[^@ ]+@[^@ ]+$", var.alarm_email))
+    error_message = "Set alarm_email to an email address (GitHub secret ALARM_EMAIL)."
+  }
+}

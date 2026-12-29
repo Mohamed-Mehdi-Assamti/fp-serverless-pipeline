@@ -24,6 +24,11 @@ variable "upload_bucket" {
   type        = string
 }
 
+variable "results_table" {
+  description = "Name of the table that GET /uploads/{id} reads."
+  type        = string
+}
+
 variable "permissions_boundary_arn" {
   description = "Required on every role CI creates (SPEC section 3 row 10)."
   type        = string

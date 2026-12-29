@@ -1,67 +1,113 @@
-"""Live check of SPEC AC-5 and AC-6 in dev: a good file gets a DONE result within 30 seconds,
-a disguised file gets a FAILED result and lands in the dead-letter queue.
+"""Live check of the whole pipeline in dev (SPEC AC-5, AC-6, AC-7), following docs/runbooks/dlq.md.
 
-Usage: python scripts/check_pipeline.py
-Run it from the owner's laptop: it reads results and queues, which CI may not do. Takes about 3 minutes.
+A good file gets a DONE result that the API returns. A disguised file gets FAILED, lands in the dead-letter
+queue and raises the alarm (this sends a real alarm mail). Then the file is fixed and the job is sent again.
+
+Usage: AWS_PROFILE=fp python scripts/check_pipeline.py
+Run it from the owner's laptop: it reads results and queues, which CI may not do. Takes 5 to 15 minutes.
 """
 
+import json
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
 
 import boto3
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
 
 ENV = "dev"
+ALARM = f"fp-jobs-dlq-not-empty-{ENV}"
+PNG = b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + (640).to_bytes(4) + (480).to_bytes(4) + b"\x08\x02\0\0\0"
 
-
-def wait_for(find, seconds: int):
-    """Call find() every 2 seconds until it returns something. Return (answer or None, seconds waited)."""
-    start = time.monotonic()
-    while not (answer := find()) and time.monotonic() - start < seconds:
-        time.sleep(2)
-    return answer, round(time.monotonic() - start)
+session = boto3.Session()
+s3, sqs = session.client("s3"), session.client("sqs")
+table = session.resource("dynamodb").Table(f"fp-results-{ENV}")
 
 
 def main() -> int:
-    account = boto3.client("sts").get_caller_identity()["Account"]
-    s3, sqs = boto3.client("s3"), boto3.client("sqs")
-    table = boto3.resource("dynamodb").Table(f"fp-results-{ENV}")
+    account = session.client("sts").get_caller_identity()["Account"]
+    bucket = f"fp-uploads-{account}-{ENV}"
     dead_letters = sqs.get_queue_url(QueueName=f"fp-jobs-dlq-{ENV}")["QueueUrl"]
+    if waiting_messages(dead_letters):
+        print("The dead-letter queue is not empty. Handle those messages first: docs/runbooks/dlq.md")
+        return 1
 
-    def upload(data: bytes, content_type: str) -> str:
-        upload_id = str(uuid.uuid4())
-        key = f"incoming/{upload_id}"
-        s3.put_object(Bucket=f"fp-uploads-{account}-{ENV}", Key=key, Body=data, ContentType=content_type)
-        return upload_id
+    good = upload(bucket, str(uuid.uuid4()), b"name,amount\nA,1\nB,2\n", "text/csv")
+    item = wait_for("AC-5 good file is DONE", lambda: result_with(good, "DONE"), 30)
+    status, answer = call_api(good)
+    check("API returns the result", status == 200 and answer["sha256"] == item["sha256"])
+    check("API answers 404 for an unknown id", call_api(str(uuid.uuid4()))[0] == 404)
 
-    def find_result(upload_id: str) -> dict | None:
-        return table.get_item(Key={"upload_id": upload_id}).get("Item")
+    bad = upload(bucket, str(uuid.uuid4()), b"this is not a picture", "image/png")
+    failed = wait_for("disguised file is FAILED", lambda: result_with(bad, "FAILED"), 30)
+    wait_for("AC-6 it raised the dead-letter alarm", lambda: alarm_state() == "ALARM", 900)
 
-    def take_dead_letter(upload_id: str) -> bool:
-        """Find our own test message and delete it. Other messages stay in the queue."""
-        answer = sqs.receive_message(QueueUrl=dead_letters, MaxNumberOfMessages=10, VisibilityTimeout=5)
-        for message in answer.get("Messages", []):
-            if upload_id in message["Body"]:
-                sqs.delete_message(QueueUrl=dead_letters, ReceiptHandle=message["ReceiptHandle"])
-                return True
-        return False
+    # The new upload alone already gives DONE. Delete that result, so only the old job can bring it back.
+    upload(bucket, bad, PNG, "image/png")
+    wait_for("fixed file is DONE", lambda: result_with(bad, "DONE"), 30)
+    table.delete_item(Key={"upload_id": bad})
+    queue_arn = sqs.get_queue_attributes(QueueUrl=dead_letters, AttributeNames=["QueueArn"])
+    sqs.start_message_move_task(SourceArn=queue_arn["Attributes"]["QueueArn"])
+    item = wait_for("AC-7 the old job ran again and is DONE", lambda: result_with(bad, "DONE"), 120)
+    check("it really was the old job", item["uploaded_at"] == failed["uploaded_at"])
+    wait_for("alarm is quiet again", lambda: alarm_state() == "OK", 900)
+    return 0
 
-    good = upload(b"name,amount\nA,1\nB,2\n", "text/csv")
-    item, seconds = wait_for(lambda: find_result(good), 30)
-    good_ok = bool(item) and item["status"] == "DONE"
-    print(f"{'PASS' if good_ok else 'FAIL'}  AC-5 good file is DONE after {seconds}s: {item}")
 
-    bad = upload(b"this is not a picture", "image/png")
-    item, seconds = wait_for(lambda: find_result(bad), 30)
-    bad_ok = bool(item) and item["status"] == "FAILED" and item["reason"] == "not_a_png"
-    print(f"{'PASS' if bad_ok else 'FAIL'}  disguised file is FAILED after {seconds}s: {item}")
+def upload(bucket: str, upload_id: str, data: bytes, content_type: str) -> str:
+    s3.put_object(Bucket=bucket, Key=f"incoming/{upload_id}", Body=data, ContentType=content_type)
+    return upload_id
 
-    print("Waiting for 3 tries, up to 5 minutes...")
-    found, seconds = wait_for(lambda: take_dead_letter(bad), 300)
-    print(
-        f"{'PASS' if found else 'FAIL'}  AC-6 disguised file reached the dead-letter queue after {seconds}s"
-    )
-    return 0 if good_ok and bad_ok and found else 1
+
+def result_with(upload_id: str, status: str) -> dict | None:
+    item = table.get_item(Key={"upload_id": upload_id}, ConsistentRead=True).get("Item")
+    return item if item and item["status"] == status else None
+
+
+def waiting_messages(queue_url: str) -> int:
+    name = "ApproximateNumberOfMessages"
+    return int(sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=[name])["Attributes"][name])
+
+
+def alarm_state() -> str:
+    alarms = session.client("cloudwatch").describe_alarms(AlarmNames=[ALARM])["MetricAlarms"]
+    return alarms[0]["StateValue"]
+
+
+def call_api(upload_id: str) -> tuple[int, dict]:
+    """GET /uploads/{id}, signed with the caller's AWS credentials."""
+    apis = session.client("apigatewayv2").get_apis()["Items"]
+    base_url = next(api["ApiEndpoint"] for api in apis if api["Name"] == f"fp-api-{ENV}")
+    request = AWSRequest("GET", f"{base_url}/uploads/{upload_id}")
+    SigV4Auth(session.get_credentials(), "execute-api", session.region_name).add_auth(request)
+    try:
+        with urllib.request.urlopen(  # noqa: S310  the address comes from our own AWS account
+            urllib.request.Request(request.url, headers=dict(request.headers)),  # noqa: S310
+            timeout=30,
+        ) as answer:
+            return answer.status, json.load(answer)
+    except urllib.error.HTTPError as error:
+        return error.code, {}
+
+
+def wait_for(name: str, find, seconds: int):
+    """Call find() every 2 seconds until it returns something, and return that."""
+    start = time.monotonic()
+    print(f"      waiting: {name} (up to {seconds}s)", flush=True)
+    while not (answer := find()) and time.monotonic() - start < seconds:
+        time.sleep(2)
+    check(f"{name} after {round(time.monotonic() - start)}s", answer)
+    return answer
+
+
+def check(name: str, ok) -> None:
+    """Print the outcome and stop at the first failure: every later step builds on this one."""
+    print(f"{'PASS' if ok else 'FAIL'}  {name}", flush=True)
+    if not ok:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

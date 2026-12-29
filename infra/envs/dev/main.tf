@@ -8,6 +8,9 @@ locals {
   # Created by infra/bootstrap. CI may only create roles that carry it (SPEC section 3 row 10).
   boundary_arn = "arn:aws:iam::${local.account_id}:policy/${var.project}-workload-boundary"
 
+  # Also from infra/bootstrap: mails the owner.
+  alerts_topic_arn = "arn:aws:sns:${var.region}:${local.account_id}:${var.project}-alerts"
+
   worker_timeout_seconds = 10
 }
 
@@ -68,5 +71,5 @@ module "alerts" {
   project                = var.project
   env                    = var.env
   dead_letter_queue_name = module.queue.dead_letter_queue_name
-  alarm_email            = var.alarm_email
+  alerts_topic_arn       = local.alerts_topic_arn
 }

@@ -13,4 +13,4 @@ Every module that creates a log group takes `log_retention_days` (SPEC C-2).
 | `queue` | M2 | `fp-jobs` + DLQ (maxReceiveCount 3), queue policy for S3 notifications |
 | `worker` | M2 | `fp-worker` Lambda, event source mapping, role, log group |
 | `results` | M2 | `fp-results` DynamoDB table (on-demand) |
-| `alerts` | M3 | DLQ alarm (> 0), SNS email topic |
+| `alerts` | M3 | DLQ alarm (> 0), mails through the topic of `infra/bootstrap` |

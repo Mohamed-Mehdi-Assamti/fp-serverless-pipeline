@@ -11,8 +11,7 @@ variable "dead_letter_queue_name" {
   type        = string
 }
 
-variable "alarm_email" {
-  description = "Who gets the alarm mail."
+variable "alerts_topic_arn" {
+  description = "SNS topic from infra/bootstrap that mails the owner."
   type        = string
-  sensitive   = true
 }

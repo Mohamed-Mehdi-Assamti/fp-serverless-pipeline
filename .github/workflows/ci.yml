@@ -114,8 +114,6 @@ jobs:
           HCL
       - name: terraform plan
         working-directory: infra/envs/dev
-        env:
-          TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
         run: |
           terraform init -input=false -backend-config=backend.hcl
           terraform plan -input=false -no-color -lock-timeout=60s -out=tf.plan
@@ -159,8 +157,6 @@ jobs:
           HCL
       - name: terraform apply
         working-directory: infra/envs/dev
-        env:
-          TF_VAR_alarm_email: ${{ secrets.ALARM_EMAIL }}
         run: |
           terraform init -input=false -backend-config=backend.hcl
           terraform apply -input=false -no-color -lock-timeout=60s -auto-approve

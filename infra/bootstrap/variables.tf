@@ -53,6 +53,6 @@ variable "budget_limit_usd" {
 }
 
 variable "budget_email" {
-  description = "Email that receives budget alerts."
+  description = "Email that receives budget alerts and alarm mails."
   type        = string
 }

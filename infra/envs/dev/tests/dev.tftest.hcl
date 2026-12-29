@@ -20,7 +20,6 @@ variables {
   env                = "dev"
   region             = "eu-west-3"
   log_retention_days = 14
-  alarm_email        = "owner@example.com"
 }
 
 run "storage" {
@@ -266,13 +265,9 @@ run "alerts" {
   module {
     source = "../../modules/alerts"
   }
-  override_resource {
-    target          = aws_sns_topic.alerts
-    override_during = plan
-    values          = { arn = "arn:aws:sns:eu-west-3:111111111111:fp-alerts-dev" }
-  }
   variables {
     dead_letter_queue_name = "fp-jobs-dlq-dev"
+    alerts_topic_arn       = "arn:aws:sns:eu-west-3:111111111111:fp-alerts"
   }
 
   assert {
@@ -281,13 +276,15 @@ run "alerts" {
       aws_cloudwatch_metric_alarm.dead_letters.metric_name == "ApproximateNumberOfMessagesVisible" &&
       aws_cloudwatch_metric_alarm.dead_letters.dimensions == tomap({ QueueName = "fp-jobs-dlq-dev" }) &&
       aws_cloudwatch_metric_alarm.dead_letters.comparison_operator == "GreaterThanThreshold" &&
-      aws_cloudwatch_metric_alarm.dead_letters.threshold == 0
+      aws_cloudwatch_metric_alarm.dead_letters.threshold == 0 &&
+      aws_cloudwatch_metric_alarm.dead_letters.statistic == "Maximum" &&
+      aws_cloudwatch_metric_alarm.dead_letters.treat_missing_data == "notBreaching"
     )
     error_message = "C-4: the alarm fires when the dead-letter queue has any message."
   }
 
   assert {
-    condition     = aws_cloudwatch_metric_alarm.dead_letters.alarm_actions == toset(["arn:aws:sns:eu-west-3:111111111111:fp-alerts-dev"]) && aws_sns_topic_subscription.owner.protocol == "email" && aws_sns_topic_subscription.owner.topic_arn == "arn:aws:sns:eu-west-3:111111111111:fp-alerts-dev"
+    condition     = aws_cloudwatch_metric_alarm.dead_letters.alarm_actions == toset(["arn:aws:sns:eu-west-3:111111111111:fp-alerts"])
     error_message = "C-4: the alarm must reach the owner by email."
   }
 

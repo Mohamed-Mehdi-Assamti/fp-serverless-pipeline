@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Milestone | M3 — read API, dead-letter alarm, runbook |
-| Round | R4, waiting for review |
+| Round | R4, reviewed and answered |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | M1 and M2 live in dev (AC-3, AC-4, AC-5, dead-letter part of AC-6 proven 2026-12-29). M3 code written, not deployed: it adds the alarm of AC-6, and AC-7 |
-| Last round | R3 — M2 queue, worker, results table, 12 findings, see handoff/R3/review-R3.md |
+| Status | M1 and M2 live in dev (AC-3, AC-4, AC-5, dead-letter part of AC-6 proven 2026-12-29). M3 reviewed, ready to deploy: it adds the alarm of AC-6, and AC-7 |
+| Last round | R4 — M3 read API, alarm, runbook, 11 findings, see handoff/R4/review-R4.md |
 
 ## Round procedure
 1. Owner updates SPEC.md / this file.

@@ -31,19 +31,20 @@ def main() -> int:
     account = session.client("sts").get_caller_identity()["Account"]
     bucket = f"fp-uploads-{account}-{ENV}"
     dead_letters = sqs.get_queue_url(QueueName=f"fp-jobs-dlq-{ENV}")["QueueUrl"]
-    if waiting_messages(dead_letters):
-        print("The dead-letter queue is not empty. Handle those messages first: docs/runbooks/dlq.md")
-        return 1
+    check("the dead-letter queue is empty (if not: docs/runbooks/dlq.md)", messages_in(dead_letters) == 0)
+    check("the alarm is quiet", alarm_state() != "ALARM")
+    check("the alarm mail address is confirmed", mail_confirmed(account))
 
     good = upload(bucket, str(uuid.uuid4()), b"name,amount\nA,1\nB,2\n", "text/csv")
     item = wait_for("AC-5 good file is DONE", lambda: result_with(good, "DONE"), 30)
     status, answer = call_api(good)
     check("API returns the result", status == 200 and answer["sha256"] == item["sha256"])
-    check("API answers 404 for an unknown id", call_api(str(uuid.uuid4()))[0] == 404)
+    check("API answers 404 for an unknown id", call_api(str(uuid.uuid4())) == (404, {"error": "not_found"}))
 
     bad = upload(bucket, str(uuid.uuid4()), b"this is not a picture", "image/png")
     failed = wait_for("disguised file is FAILED", lambda: result_with(bad, "FAILED"), 30)
-    wait_for("AC-6 it raised the dead-letter alarm", lambda: alarm_state() == "ALARM", 900)
+    wait_for("AC-6 it reached the dead-letter queue", lambda: messages_in(dead_letters) == 1, 300)
+    wait_for("AC-6 it raised the alarm", lambda: alarm_state() == "ALARM", 900)
 
     # The new upload alone already gives DONE. Delete that result, so only the old job can bring it back.
     upload(bucket, bad, PNG, "image/png")
@@ -67,9 +68,17 @@ def result_with(upload_id: str, status: str) -> dict | None:
     return item if item and item["status"] == status else None
 
 
-def waiting_messages(queue_url: str) -> int:
-    name = "ApproximateNumberOfMessages"
-    return int(sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=[name])["Attributes"][name])
+def messages_in(queue_url: str) -> int:
+    """Count all messages, also those that someone is looking at right now."""
+    names = ["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"]
+    answer = sqs.get_queue_attributes(QueueUrl=queue_url, AttributeNames=names)
+    return sum(int(count) for count in answer["Attributes"].values())
+
+
+def mail_confirmed(account: str) -> bool:
+    topic = f"arn:aws:sns:{session.region_name}:{account}:fp-alerts"
+    subscriptions = session.client("sns").list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"]
+    return any(subscription["SubscriptionArn"].startswith(topic) for subscription in subscriptions)
 
 
 def alarm_state() -> str:
@@ -90,7 +99,7 @@ def call_api(upload_id: str) -> tuple[int, dict]:
         ) as answer:
             return answer.status, json.load(answer)
     except urllib.error.HTTPError as error:
-        return error.code, {}
+        return error.code, json.load(error)
 
 
 def wait_for(name: str, find, seconds: int):

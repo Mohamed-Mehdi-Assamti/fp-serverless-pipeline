@@ -60,7 +60,7 @@ flowchart LR
 | AC-5 a file is processed within 30 s | 2 s | `scripts/check_pipeline.py` |
 | AC-6, AC-7 failure, alarm mail, run again | set aside after 196 s, alarm 132 s later, then DONE | `scripts/check_pipeline.py` |
 | AC-8 every pull request shows its plan | [example](https://github.com/Mohamed-Mehdi-Assamti/fp-serverless-pipeline/pull/6) | open a pull request |
-| AC-9 delete everything and build it again | not proven yet | [rebuild.md](docs/runbooks/rebuild.md) |
+| AC-9 delete everything and build it again | rebuilt by CI in [4 minutes](https://github.com/Mohamed-Mehdi-Assamti/fp-serverless-pipeline/actions/runs/52613171033), then all live checks passed again | [rebuild.md](docs/runbooks/rebuild.md) |
 
 ## Known limits
 

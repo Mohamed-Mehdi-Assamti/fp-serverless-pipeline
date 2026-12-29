@@ -1,5 +1,5 @@
-Can the fp-gha-apply-<env> role create, change or delete an API that is not named fp-*-<env>?
-Can a caller of POST /uploads write outside incoming/, exceed 10 MB, or use a content type outside the allowlist?
-Which permission needed by terraform apply or destroy for infra/envs/dev is missing from infra/bootstrap/iam_apply.tf?
-What is the worst-case cost of an anonymous flood at the configured throttle, and is it acceptable for a dev account on the Free plan?
-Are any of the new checkov skips hiding a real problem?
+Can a message that is not from our upload bucket reach the job queue?
+Can a job be lost, or stay stuck without reaching the dead-letter queue after 3 tries?
+Is it safe if SQS delivers the same job twice or out of order?
+Can an uploaded file crash the worker, exhaust its memory or time, or make it run very long?
+Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sqs Create/Delete/Get/SetQueueAttributes/tag, dynamodb Create/Delete/Describe/Update/tag, lambda event source mapping Create/Get/Update/Delete/tag, s3:PutBucket*, s3:GetBucket*.

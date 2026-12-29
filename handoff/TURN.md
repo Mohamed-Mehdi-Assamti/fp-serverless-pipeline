@@ -2,11 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Milestone | M1 — upload bucket + presign API |
-| Round | R2 done, fixes in |
+| Milestone | M2 — queue, worker, results table |
+| Round | R3, waiting for review |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | M1 live in dev since 2026-12-29: AC-3 and AC-4 proven by the 9 smoke checks (Actions run 52582944290). Next: M2 |
+| Status | M1 live in dev (AC-3, AC-4). M2 code written, not deployed. AC-6 is split: dead-letter queue in M2, its alarm in M3 |
 | Last round | R2 — M1 upload API, 10 findings, see handoff/R2/review-R2.md |
 
 ## Round procedure

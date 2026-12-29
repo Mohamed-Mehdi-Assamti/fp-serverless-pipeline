@@ -113,4 +113,4 @@ A permission that is not in this table is a finding.
 
 - Q-1 Region: decided 2026-12-23, `eu-west-3` (Paris).
 - Q-2 M1 front door: decided 2026-12-23, API Gateway HTTP API (see ADR 0004).
-- Q-3 Processing step for M2: checksum + metadata only, or thumbnails for images?
+- Q-3 Processing step for M2: decided 2026-12-29, check the real file type, then store checksum + metadata. No thumbnails.

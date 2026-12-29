@@ -123,6 +123,98 @@ run "api" {
   }
 }
 
+run "queue" {
+  command = plan
+  module {
+    source = "../../modules/queue"
+  }
+  override_resource {
+    target          = aws_sqs_queue.jobs
+    override_during = plan
+    values          = { arn = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev", url = "https://sqs/jobs" }
+  }
+  override_resource {
+    target          = aws_sqs_queue.dead_letters
+    override_during = plan
+    values          = { arn = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dlq-dev", url = "https://sqs/dlq" }
+  }
+  variables {
+    account_id                 = "111111111111"
+    upload_bucket              = "fp-uploads-111111111111-dev"
+    visibility_timeout_seconds = 60
+  }
+
+  assert {
+    condition = jsondecode(aws_sqs_queue.jobs.redrive_policy) == {
+      deadLetterTargetArn = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dlq-dev"
+      maxReceiveCount     = 3
+    }
+    error_message = "AC-6: a job goes to the dead-letter queue after 3 tries."
+  }
+
+  assert {
+    condition = jsondecode(aws_sqs_queue_policy.jobs.policy).Statement == [{
+      Sid       = "OnlyOurUploadBucket"
+      Effect    = "Allow"
+      Principal = { Service = "s3.amazonaws.com" }
+      Action    = "sqs:SendMessage"
+      Resource  = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev"
+      Condition = {
+        ArnEquals    = { "aws:SourceArn" = "arn:aws:s3:::fp-uploads-111111111111-dev" }
+        StringEquals = { "aws:SourceAccount" = "111111111111" }
+      }
+    }]
+    error_message = "Section 3 row 7: only our upload bucket may send jobs."
+  }
+
+  assert {
+    condition     = one(aws_s3_bucket_notification.uploads.queue).filter_prefix == "incoming/"
+    error_message = "Only files under incoming/ may become jobs."
+  }
+}
+
+run "worker" {
+  command = plan
+  module {
+    source = "../../modules/worker"
+  }
+  variables {
+    account_id               = "111111111111"
+    source_dir               = "../../../app/src"
+    upload_bucket            = "fp-uploads-111111111111-dev"
+    jobs_queue_arn           = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev"
+    jobs_queue_name          = "fp-jobs-dev"
+    results_table            = "fp-results-dev"
+    permissions_boundary_arn = "arn:aws:iam::111111111111:policy/fp-workload-boundary"
+    timeout_seconds          = 10
+  }
+
+  assert {
+    condition = jsondecode(aws_iam_role_policy.worker.policy).Statement == [
+      { Sid = "ReadUploads", Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
+      { Sid = "SaveResults", Effect = "Allow", Action = "dynamodb:PutItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
+      { Sid = "TakeJobs", Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev" },
+      { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-worker-dev:*" },
+    ]
+    error_message = "Section 3 rows 2 to 5: fp-worker may only read uploads, save results, take jobs and write its logs."
+  }
+
+  assert {
+    condition     = aws_iam_role.worker.permissions_boundary == var.permissions_boundary_arn && aws_iam_role.worker.path == "/fp-workloads/"
+    error_message = "Section 3 row 10: the role needs the workload boundary and path."
+  }
+
+  assert {
+    condition     = one(aws_lambda_event_source_mapping.jobs.scaling_config).maximum_concurrency == 2 && aws_lambda_event_source_mapping.jobs.function_response_types == toset(["ReportBatchItemFailures"])
+    error_message = "The worker must stay limited to 2 at once and report single failed jobs."
+  }
+
+  assert {
+    condition     = length(aws_lambda_function.worker.vpc_config) == 0 && aws_cloudwatch_log_group.worker.retention_in_days == 14
+    error_message = "C-1 and C-2: no VPC, and log retention must follow log_retention_days."
+  }
+}
+
 run "whole_environment" {
   command = plan
 

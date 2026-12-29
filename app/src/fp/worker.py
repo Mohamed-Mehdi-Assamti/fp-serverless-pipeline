@@ -16,6 +16,7 @@ import boto3
 
 from fp.file_details import RejectedFile, describe
 from fp.limits import DEFAULT_LIMITS, check_upload
+from fp.tracing import step
 
 
 def handler(event, _context):
@@ -51,15 +52,17 @@ def process_message(notification: dict) -> None:
 def process_file(bucket: str, key: str, uploaded_at: str) -> None:
     """Store DONE with the file's details, or store FAILED with a reason and raise."""
     upload_id = key.removeprefix(DEFAULT_LIMITS.key_prefix)
-    file = s3_client().get_object(Bucket=bucket, Key=key)
+    with step("open file", upload_id):
+        file = s3_client().get_object(Bucket=bucket, Key=key)
     size, content_type = file["ContentLength"], file["ContentType"]
     facts = {"content_type": content_type, "size": size, "uploaded_at": uploaded_at}
     try:
-        with closing(file["Body"]) as body:
-            if reason := check_upload(key, size, content_type):
-                raise RejectedFile(reason)
-            data = body.read()
-        details = describe(content_type, data)
+        with step("check file", upload_id):
+            with closing(file["Body"]) as body:
+                if reason := check_upload(key, size, content_type):
+                    raise RejectedFile(reason)
+                data = body.read()
+            details = describe(content_type, data)
     except RejectedFile as error:
         save_result(upload_id, status="FAILED", reason=str(error), **facts)
         raise
@@ -71,14 +74,15 @@ def save_result(upload_id: str, uploaded_at: str, **fields) -> None:
     """Save the item, unless it already describes a newer upload to the same key."""
     now = datetime.now(UTC).isoformat(timespec="seconds")
     table = results_table()
-    try:
-        table.put_item(
-            Item={"upload_id": upload_id, "uploaded_at": uploaded_at, "processed_at": now, **fields},
-            ConditionExpression="attribute_not_exists(upload_id) OR uploaded_at <= :uploaded_at",
-            ExpressionAttributeValues={":uploaded_at": uploaded_at},
-        )
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
-        log("newer_result_kept", upload_id=upload_id)
+    with step("save result", upload_id):  # around the try: keeping a newer result is no error
+        try:
+            table.put_item(
+                Item={"upload_id": upload_id, "uploaded_at": uploaded_at, "processed_at": now, **fields},
+                ConditionExpression="attribute_not_exists(upload_id) OR uploaded_at <= :uploaded_at",
+                ExpressionAttributeValues={":uploaded_at": uploaded_at},
+            )
+        except table.meta.client.exceptions.ConditionalCheckFailedException:
+            log("newer_result_kept", upload_id=upload_id)
 
 
 def log(event: str, **fields) -> None:

@@ -13,6 +13,7 @@ import boto3
 from botocore.config import Config
 
 from fp.limits import DEFAULT_LIMITS, UploadLimits
+from fp.tracing import step
 
 URL_LIFETIME_SECONDS = 300
 
@@ -30,7 +31,8 @@ def create_upload(event) -> dict:
         return respond(400, {"error": "bad_type", "allowed": sorted(DEFAULT_LIMITS.allowed_types)})
 
     upload_id = str(uuid.uuid4())
-    upload = presign_upload(upload_id, content_type)
+    with step("create upload link", upload_id):
+        upload = presign_upload(upload_id, content_type)
     print(json.dumps({"event": "upload_presigned", "upload_id": upload_id, "content_type": content_type}))
     return respond(201, {"upload_id": upload_id, "expires_in": URL_LIFETIME_SECONDS, "upload": upload})
 
@@ -41,7 +43,8 @@ def read_upload(upload_id: str) -> dict:
         uuid.UUID(upload_id)
     except ValueError:
         return respond(404, {"error": "not_found"})
-    item = results_table().get_item(Key={"upload_id": upload_id}, ConsistentRead=True).get("Item")
+    with step("read result", upload_id):
+        item = results_table().get_item(Key={"upload_id": upload_id}, ConsistentRead=True).get("Item")
     return respond(200, item) if item else respond(404, {"error": "not_found"})
 
 

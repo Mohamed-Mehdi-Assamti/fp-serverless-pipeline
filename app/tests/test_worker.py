@@ -6,7 +6,7 @@ import boto3
 import pytest
 from moto import mock_aws
 
-from fp import worker
+from fp import tracing, worker
 from fp.file_details import DESCRIBERS
 from fp.limits import DEFAULT_LIMITS, MB
 
@@ -163,11 +163,18 @@ def test_an_older_upload_never_replaces_a_newer_result():
     assert result("race")["status"] == "DONE"
 
 
-def test_a_job_sent_again_after_the_file_was_replaced_just_disappears():
+def test_a_job_sent_again_after_the_file_was_replaced_just_disappears(monkeypatch):
     """The path of docs/runbooks/dlq.md: the new upload already gave DONE when the old job comes back."""
     upload("replaced", PNG, "image/png")
     assert run(message("replaced", at="2026-12-29T10:00:05.000Z")) == []
+    steps = []
+    monkeypatch.setattr(tracing, "send", steps.append)
     assert run(message("replaced", at="2026-12-29T10:00:00.000Z")) == []
+    assert [(step["name"], step["fault"]) for step in steps] == [
+        ("open file", False),
+        ("check file", False),
+        ("save result", False),
+    ]
     assert result("replaced")["uploaded_at"] == "2026-12-29T10:00:05.000Z"
 
 

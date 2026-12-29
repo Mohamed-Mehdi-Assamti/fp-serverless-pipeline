@@ -89,9 +89,10 @@ run "api" {
     condition = jsondecode(aws_iam_role_policy.api.policy).Statement == [
       { Sid = "PresignUploads", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
       { Sid = "ReadResults", Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
+      { Sid = "SendTraces", Effect = "Allow", Action = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"], Resource = "*", Condition = { StringEquals = { "aws:RequestedRegion" = "eu-west-3" } } },
       { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-api-dev:*" },
     ]
-    error_message = "Section 3 rows 1, 4 and 6: fp-api may only presign uploads, read results and write its logs."
+    error_message = "Section 3 rows 1, 4, 6 and 11: fp-api may only presign uploads, read results, write its logs and send traces."
   }
 
   assert {
@@ -115,8 +116,8 @@ run "api" {
   }
 
   assert {
-    condition     = length(aws_lambda_function.api.vpc_config) == 0
-    error_message = "C-1: Lambda stays outside a VPC."
+    condition     = length(aws_lambda_function.api.vpc_config) == 0 && one(aws_lambda_function.api.tracing_config).mode == "Active"
+    error_message = "C-1: Lambda stays outside a VPC. Tracing must be on."
   }
 
   assert {
@@ -239,9 +240,10 @@ run "worker" {
       { Sid = "ReadUploads", Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
       { Sid = "SaveResults", Effect = "Allow", Action = "dynamodb:PutItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
       { Sid = "TakeJobs", Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev" },
+      { Sid = "SendTraces", Effect = "Allow", Action = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"], Resource = "*", Condition = { StringEquals = { "aws:RequestedRegion" = "eu-west-3" } } },
       { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-worker-dev:*" },
     ]
-    error_message = "Section 3 rows 2 to 5: fp-worker may only read uploads, save results, take jobs and write its logs."
+    error_message = "Section 3 rows 2 to 5 and 11: fp-worker may only read uploads, save results, take jobs, write its logs and send traces."
   }
 
   assert {
@@ -255,8 +257,8 @@ run "worker" {
   }
 
   assert {
-    condition     = length(aws_lambda_function.worker.vpc_config) == 0 && aws_cloudwatch_log_group.worker.retention_in_days == 14
-    error_message = "C-1 and C-2: no VPC, and log retention must follow log_retention_days."
+    condition     = length(aws_lambda_function.worker.vpc_config) == 0 && aws_cloudwatch_log_group.worker.retention_in_days == 14 && one(aws_lambda_function.worker.tracing_config).mode == "Active"
+    error_message = "C-1 and C-2: no VPC, and log retention must follow log_retention_days. Tracing must be on."
   }
 }
 
@@ -266,6 +268,7 @@ run "alerts" {
     source = "../../modules/alerts"
   }
   variables {
+    jobs_queue_name        = "fp-jobs-dev"
     dead_letter_queue_name = "fp-jobs-dlq-dev"
     alerts_topic_arn       = "arn:aws:sns:eu-west-3:111111111111:fp-alerts"
   }
@@ -284,12 +287,59 @@ run "alerts" {
   }
 
   assert {
-    condition     = aws_cloudwatch_metric_alarm.dead_letters.alarm_actions == toset(["arn:aws:sns:eu-west-3:111111111111:fp-alerts"])
-    error_message = "C-4: the alarm must reach the owner by email."
+    condition = (
+      aws_cloudwatch_metric_alarm.stuck_jobs.metric_name == "ApproximateAgeOfOldestMessage" &&
+      aws_cloudwatch_metric_alarm.stuck_jobs.dimensions == tomap({ QueueName = "fp-jobs-dev" }) &&
+      aws_cloudwatch_metric_alarm.stuck_jobs.comparison_operator == "GreaterThanThreshold" &&
+      aws_cloudwatch_metric_alarm.stuck_jobs.threshold == 900
+    )
+    error_message = "A job that nobody takes must raise an alarm before it is deleted."
   }
 
   assert {
-    condition     = endswith(aws_cloudwatch_metric_alarm.dead_letters.alarm_name, "-dev")
+    condition = alltrue([
+      for alarm in [aws_cloudwatch_metric_alarm.dead_letters, aws_cloudwatch_metric_alarm.stuck_jobs] : alarm.alarm_actions == toset(["arn:aws:sns:eu-west-3:111111111111:fp-alerts"])
+    ])
+    error_message = "C-4: the alarms must reach the owner by email."
+  }
+
+  assert {
+    condition     = endswith(aws_cloudwatch_metric_alarm.dead_letters.alarm_name, "-dev") && endswith(aws_cloudwatch_metric_alarm.stuck_jobs.alarm_name, "-dev")
+    error_message = "Section 3 row 9: CI may only manage names that end with the environment."
+  }
+}
+
+run "dashboard" {
+  command = plan
+  module {
+    source = "../../modules/dashboard"
+  }
+  variables {
+    api_id                 = "abc"
+    jobs_queue_name        = "fp-jobs-dev"
+    dead_letter_queue_name = "fp-jobs-dlq-dev"
+    alarm_arns             = ["arn:aws:cloudwatch:eu-west-3:111111111111:alarm:fp-jobs-dlq-not-empty-dev"]
+  }
+
+  assert {
+    condition = toset(flatten([
+      for w in jsondecode(aws_cloudwatch_dashboard.pipeline.dashboard_body).widgets : [for m in w.properties.metrics : join(" ", m)] if w.type == "metric"
+      ])) == toset([
+      "AWS/ApiGateway Count ApiId abc", "AWS/ApiGateway 4xx ApiId abc", "AWS/ApiGateway 5xx ApiId abc", "AWS/ApiGateway Latency ApiId abc",
+      "AWS/SQS ApproximateNumberOfMessagesVisible QueueName fp-jobs-dev", "AWS/SQS ApproximateAgeOfOldestMessage QueueName fp-jobs-dev",
+      "AWS/SQS ApproximateNumberOfMessagesVisible QueueName fp-jobs-dlq-dev", "AWS/Lambda Throttles FunctionName fp-worker-dev",
+      "AWS/Lambda Invocations FunctionName fp-worker-dev", "AWS/Lambda Errors FunctionName fp-worker-dev", "AWS/Lambda Duration FunctionName fp-worker-dev",
+    ])
+    error_message = "The dashboard must show the API, the queue and the worker of this environment."
+  }
+
+  assert {
+    condition     = toset(flatten([for w in jsondecode(aws_cloudwatch_dashboard.pipeline.dashboard_body).widgets : w.properties.alarms if w.type == "alarm"])) == toset(var.alarm_arns)
+    error_message = "The dashboard must show the alarms."
+  }
+
+  assert {
+    condition     = endswith(aws_cloudwatch_dashboard.pipeline.dashboard_name, "-dev")
     error_message = "Section 3 row 9: CI may only manage names that end with the environment."
   }
 }

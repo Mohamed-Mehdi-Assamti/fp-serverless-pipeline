@@ -24,9 +24,19 @@ that each wait 20 seconds, about 650,000 requests a month. Check it against the 
 | Alarm mails | first 1,000 a month free, then 2 USD per 100,000 | 0 |
 | Reading results | 0.1487 USD per million table reads, plus the API of M1 | under 0.01 USD |
 
+## M4: dashboard and tracing
+
+| Part | Price | Quiet month |
+|---|---|---|
+| Dashboard | first 3 free (up to 50 metrics each) | 0 |
+| Second alarm (stuck jobs) | 0.10 USD, first 10 alarms free | 0.10 USD, or 0 with the free alarms |
+| X-Ray traces | first 100,000 a month free, then 5 USD per million | 0 |
+
 ## Worst case
 
 `maximum_concurrency = 2` caps the worker. Two workers busy for a whole month are 5.2 million seconds, about
 **69 USD**. That is above the 5 USD target, but it needs millions of uploads from someone who holds AWS credentials
 of this account. The budget emails warn at 50 % and 100 %, they do not stop anything.
+Tracing adds up to about 13 USD per function: Lambda traces one request per second plus 5 % of the rest, which is
+at most about 2.8 million traces a month. A lower X-Ray sampling rate would cut that if traffic ever grows.
 A bad file runs 3 times before it reaches the dead-letter queue, so it costs 3 times as much as a good one.

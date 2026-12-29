@@ -4,7 +4,7 @@ Upload a file through a presigned POST, process it asynchronously (S3 â†’ SQS â†
 read the result through an API. Failures go to a dead-letter queue with an alarm and a runbook.
 All infrastructure is Terraform; CI deploys through GitHub OIDC with no stored AWS keys.
 
-> Status: **M0 done** (AWS bootstrap, OIDC). **M1 and M2 live in dev** (signed upload API, queue, worker, results). M3 (read API, failure alarm, retry runbook) is in review. See `SPEC.md` section 7 for milestones.
+> Status: **M0 done** (AWS bootstrap, OIDC). **M1 to M3 live in dev** (signed API, queue, worker, results, failure alarm, retry runbook). M4 (dashboard, tracing) is in review. See `SPEC.md` section 7 for milestones.
 
 ## Repository map
 

@@ -32,6 +32,11 @@ that each wait 20 seconds, about 650,000 requests a month. Check it against the 
 | Second alarm (stuck jobs) | 0.10 USD, first 10 alarms free | 0.10 USD, or 0 with the free alarms |
 | X-Ray traces | first 100,000 a month free, then 5 USD per million | 0 |
 
+## Real bill
+
+Read with `scripts/cost_report.py` on 2026-12-29, the day M1 to M4 went live: **0.00 USD** of the 5 USD budget, before
+credits. One day says little about a month, so read it again after four weeks.
+
 ## Worst case
 
 `maximum_concurrency = 2` caps the worker. Two workers busy for a whole month are 5.2 million seconds, about

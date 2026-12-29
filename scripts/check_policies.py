@@ -12,6 +12,7 @@ import boto3
 PREFIX = "fp-"
 EXPECTED = {"trust", "role", "policy", "bucket", "queue", "topic", "function"}
 FORBIDDEN = {"ERROR", "SECURITY_WARNING"}
+ACCEPTED = "The action apigateway:TagResource does not exist."  # AWS needs it all the same, see SPEC AC-2
 
 session = boto3.Session()
 iam, s3, sqs, sns, functions = (session.client(name) for name in ("iam", "s3", "sqs", "sns", "lambda"))
@@ -71,7 +72,7 @@ def main() -> int:
             policyDocument=text, policyType=kind, **extra
         )
         findings = [finding for page in pages for finding in page["findings"]]
-        ok = not any(finding["findingType"] in FORBIDDEN for finding in findings)
+        ok = not any(f["findingType"] in FORBIDDEN and f["findingDetails"] != ACCEPTED for f in findings)
         all_ok = all_ok and ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
         for finding in findings:

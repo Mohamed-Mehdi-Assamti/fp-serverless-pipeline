@@ -174,11 +174,11 @@ data "aws_iam_policy_document" "apply" {
     resources = ["arn:aws:apigateway:${var.region}::/tags/*"]
   }
 
-  # AWS checks these two when a stage is created with tags, but does not list them in its IAM reference
-  # (first deploy, 2026-12-29: AccessDenied on apigateway:TagResource). A policy linter may call them unknown.
+  # AWS checks this when a stage is created with tags, but does not list it in its IAM reference
+  # (first deploy, 2026-12-29: AccessDenied). Access Analyzer calls it unknown: accepted in SPEC AC-2.
   statement {
     sid       = "TagHttpApiStages"
-    actions   = ["apigateway:TagResource", "apigateway:UntagResource"]
+    actions   = ["apigateway:TagResource"]
     resources = ["arn:aws:apigateway:${var.region}::/apis/*/stages*"]
   }
 

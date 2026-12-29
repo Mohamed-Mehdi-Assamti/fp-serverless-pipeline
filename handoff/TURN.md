@@ -2,11 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Milestone | M4 — dashboard, tracing, policy and cost checks |
+| Milestone | M5 — README, diagram, demo, delete-and-rebuild proof |
 | Round | R5, reviewed and answered |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | M1 to M3 live in dev (AC-3 to AC-7 proven 2026-12-29, alarm mail received). M4 reviewed, ready to deploy (first `infra/bootstrap`, then the PR) |
+| Status | M1 to M3 live in dev (AC-3 to AC-7 proven 2026-12-29, alarm mail received). M4 live (alarms, traces and policies checked 2026-12-29). M5 written, AC-9 proven 2026-12-29 (deleted from the laptop, rebuilt by CI, all live checks passed). Demo video open. No review round: docs, one demo script and one permission less |
 | Last round | R5 — M4 dashboard, tracing, checks, 12 findings, see handoff/R5/review-R5.md |
 
 ## Round procedure

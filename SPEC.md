@@ -91,6 +91,8 @@ A permission that is not in this table is a finding.
 
 - **AC-1** `make lint test scan` passes locally and in CI with zero unsuppressed findings.
 - **AC-2** Every IAM policy passes `aws accessanalyzer validate-policy` with zero findings of type ERROR or SECURITY_WARNING.
+  One accepted exception (owner, 2026-12-29): `apigateway:TagResource`. The analyzer calls it unknown, but AWS refuses to
+  create our tagged API stage without it (first deploy, 2026-12-29).
 - **AC-3** Upload bucket blocks all public access and has default encryption.
 - **AC-4** A presigned POST rejects a file larger than the cap and a content type outside the allowlist.
 - **AC-5** A valid upload produces a `DONE` record in `fp-results-<env>` within 30 s.

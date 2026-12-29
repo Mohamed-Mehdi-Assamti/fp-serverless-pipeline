@@ -28,7 +28,7 @@ def send(details: dict) -> None:
     trace = dict(part.split("=", 1) for part in header.split(";") if "=" in part)
     if trace.get("Sampled") != "1":
         return
-    with suppress(OSError, KeyError, ValueError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+    with suppress(Exception), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         host, port = os.environ["AWS_XRAY_DAEMON_ADDRESS"].split(":")
         segment = {
             "type": "subsegment",

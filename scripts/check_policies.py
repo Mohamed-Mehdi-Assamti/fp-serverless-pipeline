@@ -5,14 +5,16 @@ Usage: AWS_PROFILE=fp python scripts/check_policies.py
 
 import json
 import sys
+from contextlib import suppress
 
 import boto3
 
 PREFIX = "fp-"
+EXPECTED = {"trust", "role", "policy", "bucket", "queue", "topic", "function"}
 FORBIDDEN = {"ERROR", "SECURITY_WARNING"}
 
 session = boto3.Session()
-iam, s3, sqs, sns = (session.client(name) for name in ("iam", "s3", "sqs", "sns"))
+iam, s3, sqs, sns, functions = (session.client(name) for name in ("iam", "s3", "sqs", "sns", "lambda"))
 
 
 def deployed_policies():
@@ -24,9 +26,10 @@ def deployed_policies():
                 continue
             trust = json.dumps(role["AssumeRolePolicyDocument"])
             yield f"trust of {name}", trust, "RESOURCE_POLICY", "AWS::IAM::AssumeRolePolicyDocument"
-            for policy in iam.list_role_policies(RoleName=name)["PolicyNames"]:
-                document = iam.get_role_policy(RoleName=name, PolicyName=policy)["PolicyDocument"]
-                yield f"{name}/{policy}", json.dumps(document), "IDENTITY_POLICY", None
+            for policies in iam.get_paginator("list_role_policies").paginate(RoleName=name):
+                for policy in policies["PolicyNames"]:
+                    document = iam.get_role_policy(RoleName=name, PolicyName=policy)["PolicyDocument"]
+                    yield f"role {name}/{policy}", json.dumps(document), "IDENTITY_POLICY", None
     for page in iam.get_paginator("list_policies").paginate(Scope="Local"):
         for policy in page["Policies"]:
             if policy["PolicyName"].startswith(PREFIX):
@@ -34,25 +37,35 @@ def deployed_policies():
                     PolicyArn=policy["Arn"], VersionId=policy["DefaultVersionId"]
                 )
                 document = version["PolicyVersion"]["Document"]
-                yield policy["PolicyName"], json.dumps(document), "IDENTITY_POLICY", None
+                yield f"policy {policy['PolicyName']}", json.dumps(document), "IDENTITY_POLICY", None
     for bucket in s3.list_buckets()["Buckets"]:
         if bucket["Name"].startswith(PREFIX):
             text = s3.get_bucket_policy(Bucket=bucket["Name"])["Policy"]
             yield f"bucket {bucket['Name']}", text, "RESOURCE_POLICY", "AWS::S3::Bucket"
-    for url in sqs.list_queues(QueueNamePrefix=PREFIX).get("QueueUrls", []):
-        text = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["Policy"])["Attributes"]["Policy"]
-        yield f"queue {url.rsplit('/', 1)[1]}", text, "RESOURCE_POLICY", None
-    for topic in sns.list_topics()["Topics"]:
-        name = topic["TopicArn"].rsplit(":", 1)[1]
-        if name.startswith(PREFIX):
-            text = sns.get_topic_attributes(TopicArn=topic["TopicArn"])["Attributes"]["Policy"]
-            yield f"topic {name}", text, "RESOURCE_POLICY", None
+    for page in sqs.get_paginator("list_queues").paginate(QueueNamePrefix=PREFIX):
+        for url in page.get("QueueUrls", []):
+            text = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["Policy"])["Attributes"]["Policy"]
+            yield f"queue {url.rsplit('/', 1)[1]}", text, "RESOURCE_POLICY", None
+    for page in sns.get_paginator("list_topics").paginate():
+        for topic in page["Topics"]:
+            name = topic["TopicArn"].rsplit(":", 1)[1]
+            if name.startswith(PREFIX):
+                text = sns.get_topic_attributes(TopicArn=topic["TopicArn"])["Attributes"]["Policy"]
+                yield f"topic {name}", text, "RESOURCE_POLICY", None
+    for page in functions.get_paginator("list_functions").paginate():
+        for function in page["Functions"]:
+            name = function["FunctionName"]
+            if name.startswith(PREFIX):
+                with suppress(functions.exceptions.ResourceNotFoundException):  # fp-worker has no policy
+                    text = functions.get_policy(FunctionName=name)["Policy"]
+                    yield f"function {name}", text, "RESOURCE_POLICY", None
 
 
 def main() -> int:
     analyzer = session.client("accessanalyzer")
-    all_ok = True
+    all_ok, missing = True, set(EXPECTED)
     for name, text, kind, resource_type in deployed_policies():
+        missing.discard(name.split()[0])
         extra = {"validatePolicyResourceType": resource_type} if resource_type else {}
         pages = analyzer.get_paginator("validate_policy").paginate(
             policyDocument=text, policyType=kind, **extra
@@ -63,7 +76,9 @@ def main() -> int:
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
         for finding in findings:
             print(f"      {finding['findingType']} {finding['issueCode']}: {finding['findingDetails']}")
-    return 0 if all_ok else 1
+    if missing:
+        print(f"FAIL  found no policy of kind {', '.join(sorted(missing))}: wrong account or region?")
+    return 0 if all_ok and not missing else 1
 
 
 if __name__ == "__main__":

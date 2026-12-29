@@ -14,4 +14,4 @@ Every module that creates a log group takes `log_retention_days` (SPEC C-2).
 | `worker` | M2 | `fp-worker` Lambda, event source mapping, role, log group |
 | `results` | M2 | `fp-results` DynamoDB table (on-demand) |
 | `dashboard` | M4 | CloudWatch dashboard for API, queue, worker and alarm |
-| `alerts` | M3 | DLQ alarm (> 0), mails through the topic of `infra/bootstrap` |
+| `alerts` | M3 | DLQ alarm (> 0) and stuck-job alarm (waiting over 15 minutes), mail through the topic of `infra/bootstrap` |

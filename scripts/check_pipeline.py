@@ -42,7 +42,9 @@ def main() -> int:
     check("API returns the result", status == 200 and answer["sha256"] == item["sha256"])
     check("API answers 404 for an unknown id", call_api(str(uuid.uuid4())) == (404, {"error": "not_found"}))
 
-    wait_for("X-Ray shows the steps of the good file", lambda: traces_of(good), 120)
+    # Only our own steps carry the upload id, so a match proves that this function sent them.
+    wait_for("X-Ray shows the steps of the worker", lambda: traces_of(good, "worker"), 120)
+    wait_for("X-Ray shows the steps of the API", lambda: call_api(good) and traces_of(good, "api"), 120)
 
     bad = upload(bucket, str(uuid.uuid4()), b"this is not a picture", "image/png")
     failed = wait_for("disguised file is FAILED", lambda: result_with(bad, "FAILED"), 30)
@@ -84,10 +86,12 @@ def mail_confirmed(account: str) -> bool:
     return any(subscription["SubscriptionArn"].startswith(topic) for subscription in subscriptions)
 
 
-def traces_of(upload_id: str) -> list:
+def traces_of(upload_id: str, function: str) -> list:
     now = time.time()
     answer = session.client("xray").get_trace_summaries(
-        StartTime=now - 600, EndTime=now, FilterExpression=f'annotation.upload_id = "{upload_id}"'
+        StartTime=now - 600,
+        EndTime=now,
+        FilterExpression=f'service("fp-{function}-{ENV}") AND annotation.upload_id = "{upload_id}"',
     )
     return answer["TraceSummaries"]
 

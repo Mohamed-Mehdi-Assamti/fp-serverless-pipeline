@@ -2,13 +2,15 @@
 locals {
   worker = ["AWS/Lambda", "FunctionName", "${var.project}-worker-${var.env}"]
   api    = ["AWS/ApiGateway", "ApiId", var.api_id]
+  jobs   = ["AWS/SQS", "QueueName", var.jobs_queue_name]
+  failed = ["AWS/SQS", "QueueName", var.dead_letter_queue_name]
 
   charts = [
     { title = "API: requests and errors", stat = "Sum", lines = [["Count", local.api], ["4xx", local.api], ["5xx", local.api]] },
     { title = "API: answer time in ms (slowest 5 %)", stat = "p95", lines = [["Latency", local.api]] },
-    { title = "Jobs waiting", stat = "Maximum", lines = [["ApproximateNumberOfMessagesVisible", ["AWS/SQS", "QueueName", var.jobs_queue_name]]] },
-    { title = "Oldest waiting job in seconds", stat = "Maximum", lines = [["ApproximateAgeOfOldestMessage", ["AWS/SQS", "QueueName", var.jobs_queue_name]]] },
-    { title = "Worker: runs and crashes", stat = "Sum", lines = [["Invocations", local.worker], ["Errors", local.worker]] },
+    { title = "Jobs waiting, and failed jobs", stat = "Maximum", lines = [["ApproximateNumberOfMessagesVisible", local.jobs], ["ApproximateNumberOfMessagesVisible", local.failed]] },
+    { title = "Oldest waiting job in seconds", stat = "Maximum", lines = [["ApproximateAgeOfOldestMessage", local.jobs]] },
+    { title = "Worker: runs, crashes, refused runs", stat = "Sum", lines = [["Invocations", local.worker], ["Errors", local.worker], ["Throttles", local.worker]] },
     { title = "Worker: run time in ms (slowest 5 %)", stat = "p95", lines = [["Duration", local.worker]] },
   ]
 }
@@ -23,7 +25,7 @@ resource "aws_cloudwatch_dashboard" "pipeline" {
         y          = 0
         width      = 24
         height     = 2
-        properties = { title = "Failed files", alarms = [var.alarm_arn] }
+        properties = { title = "Failed files, stuck jobs", alarms = var.alarm_arns }
       }],
       [for index, chart in local.charts : {
         type   = "metric"

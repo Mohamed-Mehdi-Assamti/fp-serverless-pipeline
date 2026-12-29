@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Milestone | M4 — dashboard, tracing, policy and cost checks |
-| Round | R5, waiting for review |
+| Round | R5, reviewed and answered |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | M1 to M3 live in dev (AC-3 to AC-7 proven 2026-12-29, alarm mail received). M4 code written, not deployed |
-| Last round | R4 — M3 read API, alarm, runbook, 11 findings, see handoff/R4/review-R4.md |
+| Status | M1 to M3 live in dev (AC-3 to AC-7 proven 2026-12-29, alarm mail received). M4 reviewed, ready to deploy (first `infra/bootstrap`, then the PR) |
+| Last round | R5 — M4 dashboard, tracing, checks, 12 findings, see handoff/R5/review-R5.md |
 
 ## Round procedure
 1. Owner updates SPEC.md / this file.

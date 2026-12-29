@@ -17,9 +17,9 @@ def main() -> None:
     print(f"Credits left: {credits_left.get('amount', 0)} {credits_left.get('unit', '')}")
 
     budget = session.client("budgets").describe_budget(AccountId=account, BudgetName="fp-monthly")["Budget"]
-    spent = budget["CalculatedSpend"]["ActualSpend"]
+    spent = budget.get("CalculatedSpend", {}).get("ActualSpend", {}).get("Amount", "not known yet")
     limit = budget["BudgetLimit"]
-    print(f"This month before credits: {spent['Amount']} {spent['Unit']} of {limit['Amount']}")
+    print(f"This month before credits: {spent} of {limit['Amount']} {limit['Unit']}")
 
     print("Free amounts used this month:")
     pages = session.client("freetier", region_name="us-east-1").get_paginator("get_free_tier_usage")

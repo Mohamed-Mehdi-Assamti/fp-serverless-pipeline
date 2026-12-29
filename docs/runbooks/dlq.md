@@ -8,6 +8,15 @@ You get one mail when the queue stops being empty. Later failures send no new ma
 
 Needs the owner's AWS login (`export AWS_PROFILE=fp`).
 
+## 0. The other mail: `fp-jobs-stuck-dev`
+A job has waited 15 minutes, so the worker is not taking jobs. Is the connection between queue and worker on?
+```bash
+aws lambda list-event-source-mappings --function-name fp-worker-dev \
+  --query 'EventSourceMappings[].[State,StateTransitionReason]' --output text
+```
+It must say `Enabled`. If not, or if it is missing, run the last deploy again. If it is, read the newest log lines:
+`aws logs tail /aws/lambda/fp-worker-dev --since 1h`. The jobs wait up to 7 days and run on their own after the fix.
+
 ## 1. Look
 ```bash
 Q=$(aws sqs get-queue-url --queue-name fp-jobs-dlq-dev --query QueueUrl --output text)

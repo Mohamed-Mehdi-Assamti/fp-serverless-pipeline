@@ -48,7 +48,9 @@ def test_sends_nothing_when_the_request_is_not_traced(daemon, monkeypatch, heade
         daemon.recv(65535)
 
 
-@pytest.mark.parametrize("address", [None, "", "no-port", "127.0.0.1:x", "not a host:2000"])
+@pytest.mark.parametrize(
+    "address", [None, "", "no-port", "127.0.0.1:x", "127.0.0.1:70000", "not a host:2000"]
+)
 def test_a_broken_trace_never_breaks_the_job(daemon, monkeypatch, address):
     if address is None:
         monkeypatch.delenv("AWS_XRAY_DAEMON_ADDRESS")

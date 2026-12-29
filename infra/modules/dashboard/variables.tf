@@ -18,7 +18,11 @@ variable "jobs_queue_name" {
   type = string
 }
 
-variable "alarm_arn" {
-  description = "Alarm shown at the top of the page."
-  type        = string
+variable "dead_letter_queue_name" {
+  type = string
+}
+
+variable "alarm_arns" {
+  description = "Alarms shown at the top of the page."
+  type        = list(string)
 }

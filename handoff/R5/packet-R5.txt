@@ -1,0 +1,1342 @@
+ROLE: You are the Critic in an Author/Critic review. Review ONLY the material below against the SPEC excerpt. This is round R5.
+Focus: security, IAM least privilege (against the SPEC IAM matrix), cost, failure modes and edge cases, missing tests.
+OUTPUT FORMAT: one block per finding, exactly:
+ID: R5-NN | Severity: critical/high/medium/low | File: path:line
+Claim: ...
+Violates: SPEC section/row, constraint or AC id (or 'none - best practice')
+Verify: a command or test that proves it
+Fix: ...
+Then answer the open questions. Flag any scanner finding you think should be suppressed, with the reason.
+A finding without a Verify step is advisory only. Do not write code beyond the Fix line.
+
+=== SPEC EXCERPT (verbatim) ===
+## 3. IAM matrix
+
+Every row is one principal → actions → exact resources. The Critic checks code against this table.
+A permission that is not in this table is a finding.
+
+| # | Principal | Allowed actions | Resources |
+|---|-----------|-----------------|-----------|
+| 1 | Lambda role `fp-api-<env>` | s3:PutObject (presign only) | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 2 | Lambda role `fp-worker-<env>` | s3:GetObject | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 3 | Lambda role `fp-worker-<env>` | dynamodb:PutItem, dynamodb:GetItem | table `fp-results-<env>` only |
+| 4 | Lambda roles `fp-*-<env>` | logs:CreateLogStream, logs:PutLogEvents | own log group `/aws/lambda/<function>` only |
+| 5 | Lambda role `fp-worker-<env>` | sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility | queue `fp-jobs-<env>` only |
+| 6 | Lambda role `fp-api-<env>` | dynamodb:GetItem | table `fp-results-<env>` only |
+| 7 | S3 bucket notification | sqs:SendMessage (queue policy, condition aws:SourceArn = upload bucket) | queue `fp-jobs-<env>` |
+| 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
+| 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`); execute-api:Invoke on `POST /uploads` for the smoke test | `fp-*-<env>` only (exception: API Gateway routes, integrations, stages and tags are limited by region and path, IAM has no name condition for them; Lambda event source mappings have random ids, so they are limited by function name and their tags by account only); trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
+| 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
+| 11 | Lambda roles `fp-*-<env>` | xray:PutTraceSegments, xray:PutTelemetryRecords | `*`, only in the project region (IAM has no resource for these actions) |
+
+## 4. Cost ceiling
+
+- Dev target: **< 5 USD / month**, ideally 0 inside Free plan credits.
+- AWS Budget created in bootstrap; alerts at 50 % and 100 % of the monthly limit (email).
+- Infracost (or a manual estimate) attached to any PR that adds a billable resource.
+
+## 5. Constraints
+
+- **C-1** No NAT Gateway. Lambda runs outside a VPC unless a later milestone requires it (needs an ADR).
+- **C-2** Every CloudWatch Log Group sets `retention_in_days` between 7 and 14. Never infinite.
+- **C-3** Uploads only via presigned S3 **POST** (not PUT: only a POST policy can enforce a size range),
+  with a file-size cap (`content-length-range`, default 10 MB)
+  and a content-type allowlist (default: `image/png`, `image/jpeg`, `application/pdf`, `text/csv`).
+- **C-4** CloudWatch alarm when DLQ `ApproximateNumberOfMessagesVisible > 0`, notifying SNS email;
+  inspection/redrive runbook at `docs/runbooks/dlq.md`.
+- **C-5** No long-lived AWS access keys anywhere (repo, CI secrets, laptop profiles for CI). CI uses OIDC.
+- **C-6** Terraform remote state in an encrypted, versioned S3 bucket with state locking
+  (S3 native lock file, `use_lockfile = true`). Bootstrap state stays local and git-ignored.
+- **C-7** Upload bucket: all public access blocked, default encryption on, objects under `incoming/`
+  expire after 7 days in dev.
+- **C-8** Everything is reproducible: `terraform destroy` then `terraform apply` restores a working env.
+
+## 6. Acceptance criteria
+
+- **AC-1** `make lint test scan` passes locally and in CI with zero unsuppressed findings.
+- **AC-2** Every IAM policy passes `aws accessanalyzer validate-policy` with zero findings of type ERROR or SECURITY_WARNING.
+- **AC-3** Upload bucket blocks all public access and has default encryption.
+- **AC-4** A presigned POST rejects a file larger than the cap and a content type outside the allowlist.
+- **AC-5** A valid upload produces a `DONE` record in `fp-results-<env>` within 30 s.
+- **AC-6** A malformed file lands in the DLQ within 3 receives, and the DLQ alarm fires.
+- **AC-7** The DLQ runbook redrives a fixed message to `DONE` end to end.
+- **AC-8** A PR shows a `terraform plan` comment produced through the OIDC plan role.
+- **AC-9** `terraform destroy` then `terraform apply` on dev succeeds with no manual steps.
+
+
+=== GIT DIFF (raw: git diff main...HEAD) ===
+diff --git a/.checkov.yaml b/.checkov.yaml
+index cb6bb22..da02ff9 100644
+--- a/.checkov.yaml
++++ b/.checkov.yaml
+@@ -13,4 +13,3 @@ skip-check:
+   - CKV_AWS_145   # S3 KMS: SPEC AC-3 satisfied with SSE-S3 (AES256)
+   - CKV_AWS_117   # Lambda in a VPC: SPEC C-1 and ADR 0002 keep Lambda outside a VPC
+   - CKV_AWS_272   # Lambda code signing: code only arrives from CI after review and approval
+-  - CKV_AWS_50    # X-Ray tracing: planned for M4, needs a SPEC row first
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index d96a9f8..e76f121 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -1,5 +1,6 @@
+ # CI gates = the final judge (SPEC AC-1). A PR cannot merge unless every job passes.
+-# Action major versions: bump to the latest when you create the repo.
++# Actions are locked to a commit, because a version tag can be moved to other code. To update one, look up the commit
++# of the new version: git ls-remote --tags https://github.com/<owner>/<action>
+ name: ci
+ 
+ on:
+@@ -21,19 +22,19 @@ jobs:
+   lint:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v7
+-      - uses: hashicorp/setup-terraform@v4
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+         with:
+           terraform_version: ${{ env.TF_VERSION }}
+       - name: terraform fmt
+         run: terraform fmt -check -recursive infra
+-      - uses: terraform-linters/setup-tflint@v6
++      - uses: terraform-linters/setup-tflint@6ffdbaa3be476b3431f7275c26966ef32ff60337 # v6.3.2
+       - name: tflint
+         run: |
+           tflint --init
+           tflint --chdir=infra/bootstrap
+           tflint --chdir=infra/envs/dev
+-      - uses: actions/setup-python@v7
++      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+         with:
+           python-version: "3.12"
+       - run: pip install ruff
+@@ -42,8 +43,8 @@ jobs:
+   validate:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v7
+-      - uses: hashicorp/setup-terraform@v4
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+         with:
+           terraform_version: ${{ env.TF_VERSION }}
+       - name: terraform validate (no backend, no credentials)
+@@ -60,25 +61,25 @@ jobs:
+   security:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v7
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+         with:
+           fetch-depth: 0
+-      - uses: actions/setup-python@v7
++      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+         with:
+           python-version: "3.12"
+       - run: pip install checkov
+       - name: checkov (config in .checkov.yaml)
+         run: checkov --config-file .checkov.yaml
+       - name: gitleaks (secrets)
+-        uses: gitleaks/gitleaks-action@v3
++        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+         env:
+           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+ 
+   test:
+     runs-on: ubuntu-latest
+     steps:
+-      - uses: actions/checkout@v7
+-      - uses: actions/setup-python@v7
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+         with:
+           python-version: "3.12"
+       - run: pip install -r requirements-dev.txt
+@@ -94,12 +95,12 @@ jobs:
+       id-token: write        # OIDC token for AWS
+       pull-requests: write   # post the plan as a PR comment (SPEC AC-8)
+     steps:
+-      - uses: actions/checkout@v7
+-      - uses: hashicorp/setup-terraform@v4
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+         with:
+           terraform_version: ${{ env.TF_VERSION }}
+           terraform_wrapper: false
+-      - uses: aws-actions/configure-aws-credentials@v6
++      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+         with:
+           role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+           aws-region: ${{ vars.AWS_REGION || 'eu-west-3' }}
+@@ -119,7 +120,7 @@ jobs:
+           terraform plan -input=false -no-color -lock-timeout=60s -out=tf.plan
+           terraform show -no-color tf.plan > plan.txt
+       - name: comment plan on PR
+-        uses: actions/github-script@v9
++        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+         with:
+           script: |
+             const fs = require('fs');
+@@ -137,12 +138,12 @@ jobs:
+       contents: read
+       id-token: write        # OIDC token for AWS
+     steps:
+-      - uses: actions/checkout@v7
+-      - uses: hashicorp/setup-terraform@v4
++      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
++      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+         with:
+           terraform_version: ${{ env.TF_VERSION }}
+           terraform_wrapper: false
+-      - uses: aws-actions/configure-aws-credentials@v6
++      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+         with:
+           role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+           aws-region: ${{ vars.AWS_REGION || 'eu-west-3' }}
+diff --git a/README.md b/README.md
+index 97ca08f..0118cfb 100644
+--- a/README.md
++++ b/README.md
+@@ -4,7 +4,7 @@ Upload a file through a presigned POST, process it asynchronously (S3 → SQS 
+ read the result through an API. Failures go to a dead-letter queue with an alarm and a runbook.
+ All infrastructure is Terraform; CI deploys through GitHub OIDC with no stored AWS keys.
+ 
+-> Status: **M0 done** (AWS bootstrap, OIDC). **M1 and M2 live in dev** (signed upload API, queue, worker, results). M3 (read API, failure alarm, retry runbook) is in review. See `SPEC.md` section 7 for milestones.
++> Status: **M0 done** (AWS bootstrap, OIDC). **M1 to M3 live in dev** (signed API, queue, worker, results, failure alarm, retry runbook). M4 (dashboard, tracing) is in review. See `SPEC.md` section 7 for milestones.
+ 
+ ## Repository map
+ 
+diff --git a/SPEC.md b/SPEC.md
+index 6c734fe..9c1fe37 100644
+--- a/SPEC.md
++++ b/SPEC.md
+@@ -63,6 +63,7 @@ A permission that is not in this table is a finding.
+ | 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
+ | 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`); execute-api:Invoke on `POST /uploads` for the smoke test | `fp-*-<env>` only (exception: API Gateway routes, integrations, stages and tags are limited by region and path, IAM has no name condition for them; Lambda event source mappings have random ids, so they are limited by function name and their tags by account only); trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
+ | 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
++| 11 | Lambda roles `fp-*-<env>` | xray:PutTraceSegments, xray:PutTelemetryRecords | `*`, only in the project region (IAM has no resource for these actions) |
+ 
+ ## 4. Cost ceiling
+ 
+diff --git a/app/src/fp/api.py b/app/src/fp/api.py
+index 6b2000c..5cc87f0 100644
+--- a/app/src/fp/api.py
++++ b/app/src/fp/api.py
+@@ -13,6 +13,7 @@ import boto3
+ from botocore.config import Config
+ 
+ from fp.limits import DEFAULT_LIMITS, UploadLimits
++from fp.tracing import step
+ 
+ URL_LIFETIME_SECONDS = 300
+ 
+@@ -30,7 +31,8 @@ def create_upload(event) -> dict:
+         return respond(400, {"error": "bad_type", "allowed": sorted(DEFAULT_LIMITS.allowed_types)})
+ 
+     upload_id = str(uuid.uuid4())
+-    upload = presign_upload(upload_id, content_type)
++    with step("create upload link", upload_id):
++        upload = presign_upload(upload_id, content_type)
+     print(json.dumps({"event": "upload_presigned", "upload_id": upload_id, "content_type": content_type}))
+     return respond(201, {"upload_id": upload_id, "expires_in": URL_LIFETIME_SECONDS, "upload": upload})
+ 
+@@ -41,7 +43,8 @@ def read_upload(upload_id: str) -> dict:
+         uuid.UUID(upload_id)
+     except ValueError:
+         return respond(404, {"error": "not_found"})
+-    item = results_table().get_item(Key={"upload_id": upload_id}, ConsistentRead=True).get("Item")
++    with step("read result", upload_id):
++        item = results_table().get_item(Key={"upload_id": upload_id}, ConsistentRead=True).get("Item")
+     return respond(200, item) if item else respond(404, {"error": "not_found"})
+ 
+ 
+diff --git a/app/src/fp/tracing.py b/app/src/fp/tracing.py
+new file mode 100644
+index 0000000..bc15f20
+--- /dev/null
++++ b/app/src/fp/tracing.py
+@@ -0,0 +1,42 @@
++"""Time the steps of a request in AWS X-Ray, labelled with the upload id (ADR 0005).
++
++Find everything about one file in X-Ray with the filter: annotation.upload_id = "<upload id>"
++"""
++
++import json
++import os
++import secrets
++import socket
++import time
++from contextlib import contextmanager, suppress
++
++
++@contextmanager
++def step(name: str, upload_id: str):
++    """Measure the code inside "with step(...)" and send it to X-Ray. An error marks it as failed."""
++    start, failed = time.time(), True
++    try:
++        yield
++        failed = False
++    finally:
++        send({"name": name, "start_time": start, "fault": failed, "annotations": {"upload_id": upload_id}})
++
++
++def send(details: dict) -> None:
++    """Hand one step to the X-Ray daemon that Lambda runs next to our code. Never fails."""
++    header = os.environ.get("_X_AMZN_TRACE_ID", "")  # Root=1-...;Parent=...;Sampled=1
++    trace = dict(part.split("=", 1) for part in header.split(";") if "=" in part)
++    if trace.get("Sampled") != "1":
++        return
++    with suppress(OSError, KeyError, ValueError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
++        host, port = os.environ["AWS_XRAY_DAEMON_ADDRESS"].split(":")
++        segment = {
++            "type": "subsegment",
++            "id": secrets.token_hex(8),
++            "trace_id": trace["Root"],
++            "parent_id": trace["Parent"],
++            "end_time": time.time(),
++            **details,
++        }
++        message = '{"format": "json", "version": 1}\n' + json.dumps(segment)
++        sender.sendto(message.encode(), (host, int(port)))
+diff --git a/app/src/fp/worker.py b/app/src/fp/worker.py
+index 56c1d10..a6ddf83 100644
+--- a/app/src/fp/worker.py
++++ b/app/src/fp/worker.py
+@@ -16,6 +16,7 @@ import boto3
+ 
+ from fp.file_details import RejectedFile, describe
+ from fp.limits import DEFAULT_LIMITS, check_upload
++from fp.tracing import step
+ 
+ 
+ def handler(event, _context):
+@@ -51,15 +52,16 @@ def process_message(notification: dict) -> None:
+ def process_file(bucket: str, key: str, uploaded_at: str) -> None:
+     """Store DONE with the file's details, or store FAILED with a reason and raise."""
+     upload_id = key.removeprefix(DEFAULT_LIMITS.key_prefix)
+-    file = s3_client().get_object(Bucket=bucket, Key=key)
++    with step("open file", upload_id):
++        file = s3_client().get_object(Bucket=bucket, Key=key)
+     size, content_type = file["ContentLength"], file["ContentType"]
+     facts = {"content_type": content_type, "size": size, "uploaded_at": uploaded_at}
+     try:
+-        with closing(file["Body"]) as body:
++        with step("check file", upload_id), closing(file["Body"]) as body:
+             if reason := check_upload(key, size, content_type):
+                 raise RejectedFile(reason)
+             data = body.read()
+-        details = describe(content_type, data)
++            details = describe(content_type, data)
+     except RejectedFile as error:
+         save_result(upload_id, status="FAILED", reason=str(error), **facts)
+         raise
+@@ -72,11 +74,12 @@ def save_result(upload_id: str, uploaded_at: str, **fields) -> None:
+     now = datetime.now(UTC).isoformat(timespec="seconds")
+     table = results_table()
+     try:
+-        table.put_item(
+-            Item={"upload_id": upload_id, "uploaded_at": uploaded_at, "processed_at": now, **fields},
+-            ConditionExpression="attribute_not_exists(upload_id) OR uploaded_at <= :uploaded_at",
+-            ExpressionAttributeValues={":uploaded_at": uploaded_at},
+-        )
++        with step("save result", upload_id):
++            table.put_item(
++                Item={"upload_id": upload_id, "uploaded_at": uploaded_at, "processed_at": now, **fields},
++                ConditionExpression="attribute_not_exists(upload_id) OR uploaded_at <= :uploaded_at",
++                ExpressionAttributeValues={":uploaded_at": uploaded_at},
++            )
+     except table.meta.client.exceptions.ConditionalCheckFailedException:
+         log("newer_result_kept", upload_id=upload_id)
+ 
+diff --git a/app/tests/test_tracing.py b/app/tests/test_tracing.py
+new file mode 100644
+index 0000000..d6c90e2
+--- /dev/null
++++ b/app/tests/test_tracing.py
+@@ -0,0 +1,59 @@
++import json
++import socket
++
++import pytest
++
++from fp.tracing import step
++
++TRACE = "Root=1-581cf771-a006649127e371903a2de979;Parent=70de5b6f19ff9a0b;Sampled={};Lineage=1:abc:0"
++
++
++@pytest.fixture
++def daemon(monkeypatch):
++    """A local stand-in for the X-Ray program that Lambda runs."""
++    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver:
++        receiver.bind(("127.0.0.1", 0))
++        receiver.settimeout(0.2)
++        monkeypatch.setenv("AWS_XRAY_DAEMON_ADDRESS", f"127.0.0.1:{receiver.getsockname()[1]}")
++        monkeypatch.setenv("_X_AMZN_TRACE_ID", TRACE.format(1))
++        yield receiver
++
++
++def test_sends_a_labelled_step(daemon):
++    with step("check file", upload_id="abc"):
++        pass
++    header, segment = daemon.recv(65535).decode().split("\n")
++    segment = json.loads(segment)
++    assert json.loads(header) == {"format": "json", "version": 1}
++    assert segment["trace_id"] == "1-581cf771-a006649127e371903a2de979"
++    assert segment["parent_id"] == "70de5b6f19ff9a0b"
++    assert (segment["type"], segment["name"], segment["fault"]) == ("subsegment", "check file", False)
++    assert segment["annotations"] == {"upload_id": "abc"}
++    assert len(segment["id"]) == 16
++    assert segment["start_time"] <= segment["end_time"]
++
++
++def test_a_failed_step_is_marked_and_the_error_goes_on(daemon):
++    with pytest.raises(ValueError), step("check file", upload_id="abc"):
++        raise ValueError
++    assert json.loads(daemon.recv(65535).decode().split("\n")[1])["fault"] is True
++
++
++@pytest.mark.parametrize("header", ["", TRACE.format(0), "Root=1-2-3", "Root=1-2-3;Sampled=1"])
++def test_sends_nothing_when_the_request_is_not_traced(daemon, monkeypatch, header):
++    monkeypatch.setenv("_X_AMZN_TRACE_ID", header)
++    with step("check file", upload_id="abc"):
++        pass
++    with pytest.raises(TimeoutError):
++        daemon.recv(65535)
++
++
++@pytest.mark.parametrize("address", [None, "", "no-port", "127.0.0.1:x", "not a host:2000"])
++def test_a_broken_trace_never_breaks_the_job(daemon, monkeypatch, address):
++    if address is None:
++        monkeypatch.delenv("AWS_XRAY_DAEMON_ADDRESS")
++    else:
++        monkeypatch.setenv("AWS_XRAY_DAEMON_ADDRESS", address)
++    with step("check file", upload_id="abc"):
++        done = True
++    assert done
+diff --git a/docs/adr/0003-checkov-suppressions.md b/docs/adr/0003-checkov-suppressions.md
+index 73ada95..0189ae3 100644
+--- a/docs/adr/0003-checkov-suppressions.md
++++ b/docs/adr/0003-checkov-suppressions.md
+@@ -10,7 +10,7 @@ Skip in `.checkov.yaml`: CKV_AWS_338 (conflicts with SPEC C-2), CKV_AWS_144, CKV
+ CKV_AWS_145 (SSE-S3 satisfies AC-3).
+ Never skip IAM wildcard checks (CKV_AWS_289/290/355), log retention (CKV_AWS_66) or public access block (CKV2_AWS_6).
+ 
+-Added in M1 (2026-12-29, proposed): CKV_AWS_117 (SPEC C-1), CKV_AWS_272, CKV_AWS_50 (X-Ray is M4).
++Added in M1 (2026-12-29, proposed): CKV_AWS_117 (SPEC C-1), CKV_AWS_272. CKV_AWS_50 was skipped until M4 added X-Ray.
+ Single-resource skips sit next to the code they cover, so later resources are still checked: CKV_AWS_21, CKV_AWS_76,
+ CKV_AWS_115, CKV_AWS_116, CKV_AWS_173, and CKV2_AWS_62 on both buckets (moved out of the global list after review R2).
+ M2 adds CKV_AWS_28 and CKV_AWS_119 on the results table. M3 adds CKV_AWS_26 on the alert topic.
+diff --git a/docs/adr/0005-tracing-without-sdk.md b/docs/adr/0005-tracing-without-sdk.md
+new file mode 100644
+index 0000000..dcaf26e
+--- /dev/null
++++ b/docs/adr/0005-tracing-without-sdk.md
+@@ -0,0 +1,17 @@
++# 0005 — X-Ray tracing without a tracing library
++
++Date: 2026-12-29 · Status: **accepted** (owner chose tracing for M4)
++
++## Context
++Lambda's own X-Ray support shows how long a run took, but not which file it was or which step was slow.
++The X-Ray SDK for that has been in maintenance mode since 2026-02-25. AWS recommends OpenTelemetry, which adds a large
++layer and slower cold starts. Our zip has no dependencies today, and boto3 comes with Lambda.
++
++## Decision
++Turn on Lambda active tracing. `fp.tracing.step` sends each step as an X-Ray subsegment to the X-Ray daemon that Lambda
++runs next to the code, in the documented UDP format. Every step carries the upload id as an annotation.
++
++## Consequences
++About 40 lines to maintain, no dependency. The upload link and the processing are two separate traces, because the
++browser or curl upload in between is not traced: the filter `annotation.upload_id = "<upload id>"` shows both.
++If AWS ever removes the daemon from Lambda, steps silently disappear and nothing else breaks. Then move to OpenTelemetry.
+diff --git a/docs/cost.md b/docs/cost.md
+index 92c570b..07dd659 100644
+--- a/docs/cost.md
++++ b/docs/cost.md
+@@ -24,6 +24,13 @@ that each wait 20 seconds, about 650,000 requests a month. Check it against the
+ | Alarm mails | first 1,000 a month free, then 2 USD per 100,000 | 0 |
+ | Reading results | 0.1487 USD per million table reads, plus the API of M1 | under 0.01 USD |
+ 
++## M4: dashboard and tracing
++
++| Part | Price | Quiet month |
++|---|---|---|
++| Dashboard | first 3 free (up to 50 metrics each) | 0 |
++| X-Ray traces | first 100,000 a month free, then 5 USD per million | 0 |
++
+ ## Worst case
+ 
+ `maximum_concurrency = 2` caps the worker. Two workers busy for a whole month are 5.2 million seconds, about
+diff --git a/docs/threat-model.md b/docs/threat-model.md
+index c910169..154a2ee 100644
+--- a/docs/threat-model.md
++++ b/docs/threat-model.md
+@@ -15,6 +15,7 @@ Owner fills this in during M1; the Critic attacks it for missing threats each mi
+ | T9 | HTTP API | Repudiation: no access logs, so refused or throttled requests are only visible as metric counts, without caller IP | accepted for dev: access logs need account-wide log-delivery permissions for CI | none |
+ | T10 | Uploaded file | Tampering: content does not match the declared type (S3 checks the label, not the bytes) | the worker checks the real bytes and marks the upload FAILED (`fp.file_details`). It reads headers only, so a valid header with bad content after it still passes. Files are never executed or served | `app/tests/test_worker.py`, `scripts/check_pipeline.py` |
+ | T11 | Results table, logs | Information disclosure: file content leaks | only size, fingerprint and basic facts are stored, never content | `app/tests/test_worker.py` |
++| T17 | Traces | Information disclosure: file content in X-Ray | a step sends its name, times and the upload id, nothing else | `app/tests/test_tracing.py` |
+ | T12 | Results table | Tampering: a link reused for a second file, or late messages, let an old result replace a newer one | the item keeps the upload time and only an equal or newer upload may replace it | `app/tests/test_worker.py` |
+ | T13 | Read API | Information disclosure: someone reads other people's results | only signed AWS callers of this account, and the answer holds facts about a file, never its content. Every signed caller can read every result: accepted, user accounts are a non-goal (SPEC section 1) | `scripts/smoke_upload.py`, `scripts/check_pipeline.py` |
+ | T14 | Alarm mail | Information disclosure: the owner's address appears in the public repository or in a plan comment | topic and address are set up in `infra/bootstrap` from the laptop. CI never sees them | `infra/bootstrap/alerts.tf` |
+diff --git a/handoff/TURN.md b/handoff/TURN.md
+index 0dd87f9..2ef4254 100644
+--- a/handoff/TURN.md
++++ b/handoff/TURN.md
+@@ -2,11 +2,11 @@
+ 
+ | Field | Value |
+ |---|---|
+-| Milestone | M3 — read API, dead-letter alarm, runbook |
+-| Round | R4, reviewed and answered |
++| Milestone | M4 — dashboard, tracing, policy and cost checks |
++| Round | R5, waiting for review |
+ | Author | Claude |
+ | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
+-| Status | M1 and M2 live in dev (AC-3, AC-4, AC-5, dead-letter part of AC-6 proven 2026-12-29). M3 reviewed, ready to deploy: it adds the alarm of AC-6, and AC-7 |
++| Status | M1 to M3 live in dev (AC-3 to AC-7 proven 2026-12-29, alarm mail received). M4 code written, not deployed |
+ | Last round | R4 — M3 read API, alarm, runbook, 11 findings, see handoff/R4/review-R4.md |
+ 
+ ## Round procedure
+diff --git a/handoff/questions.txt b/handoff/questions.txt
+index f04efe7..4ef25b2 100644
+--- a/handoff/questions.txt
++++ b/handoff/questions.txt
+@@ -1,6 +1,6 @@
+-Can anyone who is not a signed caller of this AWS account read a result, or learn that an upload id exists?
+-Can a failed job reach the dead-letter queue without an alarm mail to the owner?
+-Can the owner's email address leak through the repository, a pull request, a plan comment or a CI log?
+-If someone follows docs/runbooks/dlq.md step by step, does any command fail, lose a job or do more than the text says?
+-Does scripts/check_pipeline.py really prove AC-7, or could it pass without the old job being processed again?
+-Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sns Create/Delete/Get/SetTopicAttributes, Subscribe/Unsubscribe, Get/SetSubscriptionAttributes, ListSubscriptionsByTopic and tags; cloudwatch PutMetricAlarm/DeleteAlarms/DescribeAlarms and tags; apigateway routes; lambda Add/RemovePermission.
++Can tracing ever make an upload, a job or an API answer fail or get noticeably slower?
++Does anything other than step names, times and the upload id reach X-Ray?
++Can xray:PutTraceSegments on * be used for something harmful, and is the region condition effective?
++Which part of the pipeline can break without the dashboard or the alarm showing it?
++Does scripts/check_policies.py miss any policy of this project (SPEC AC-2)?
++Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has lambda:UpdateFunctionConfiguration, and this change adds the dashboard actions and the tracing actions in the boundary.
+diff --git a/infra/bootstrap/iam_apply.tf b/infra/bootstrap/iam_apply.tf
+index e3b109e..3ca3f0f 100644
+--- a/infra/bootstrap/iam_apply.tf
++++ b/infra/bootstrap/iam_apply.tf
+@@ -15,7 +15,7 @@ locals {
+ }
+ 
+ # ---------- permissions boundary every workload role must carry ----------
+-# Exactly the actions of SPEC section 3 rows 1-6. X-Ray tracing (M4) needs a SPEC row first.
++# Exactly the actions of SPEC section 3 rows 1-6 and 11.
+ resource "aws_iam_policy" "workload_boundary" {
+   name        = "${local.p}-workload-boundary"
+   description = "Ceiling for any role the apply role creates. Prevents privilege escalation."
+@@ -45,6 +45,13 @@ resource "aws_iam_policy" "workload_boundary" {
+         Effect   = "Allow"
+         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+         Resource = "arn:aws:logs:*:${local.acct}:log-group:/aws/lambda/${local.p}-*:*"
++      },
++      {
++        Sid       = "Traces"
++        Effect    = "Allow"
++        Action    = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
++        Resource  = "*" # IAM knows no resource for these actions
++        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
+       }
+     ]
+   })
+@@ -228,6 +235,12 @@ data "aws_iam_policy_document" "apply" {
+     resources = ["arn:aws:cloudwatch:*:${local.acct}:alarm:*"]
+   }
+ 
++  statement {
++    sid       = "Dashboards"
++    actions   = ["cloudwatch:PutDashboard", "cloudwatch:GetDashboard", "cloudwatch:DeleteDashboards"]
++    resources = ["arn:aws:cloudwatch::${local.acct}:dashboard/${local.p}-*-${each.key}"]
++  }
++
+   statement {
+     sid = "ListOnlyNotResourceScoped"
+     actions = [
+diff --git a/infra/bootstrap/tests/iam.tftest.hcl b/infra/bootstrap/tests/iam.tftest.hcl
+index dffffb4..9850ec3 100644
+--- a/infra/bootstrap/tests/iam.tftest.hcl
++++ b/infra/bootstrap/tests/iam.tftest.hcl
+@@ -84,14 +84,17 @@ run "boundary" {
+       "s3:GetObject", "s3:PutObject",
+       "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility",
+       "dynamodb:GetItem", "dynamodb:PutItem",
+-      "logs:CreateLogStream", "logs:PutLogEvents"
++      "logs:CreateLogStream", "logs:PutLogEvents",
++      "xray:PutTraceSegments", "xray:PutTelemetryRecords"
+     ])
+-    error_message = "Rows 1-6: the boundary must hold exactly the actions listed in SPEC section 3."
++    error_message = "Rows 1-6 and 11: the boundary must hold exactly the actions listed in SPEC section 3."
+   }
+ 
+   assert {
+-    condition     = !strcontains(aws_iam_policy.workload_boundary.policy, "tfstate") && !strcontains(aws_iam_policy.workload_boundary.policy, "\"*\"")
+-    error_message = "The boundary must not reach the state bucket or use a bare * resource."
++    condition = !strcontains(aws_iam_policy.workload_boundary.policy, "tfstate") && [
++      for s in jsondecode(aws_iam_policy.workload_boundary.policy).Statement : [s.Sid, s.Condition.StringEquals["aws:RequestedRegion"]] if s.Resource == "*"
++    ] == [["Traces", "eu-west-3"]]
++    error_message = "The boundary must not reach the state bucket. Only traces may use a bare * resource, and only in our region."
+   }
+ }
+ 
+diff --git a/infra/envs/dev/main.tf b/infra/envs/dev/main.tf
+index 6eee726..24fdbbc 100644
+--- a/infra/envs/dev/main.tf
++++ b/infra/envs/dev/main.tf
+@@ -73,3 +73,13 @@ module "alerts" {
+   dead_letter_queue_name = module.queue.dead_letter_queue_name
+   alerts_topic_arn       = local.alerts_topic_arn
+ }
++
++module "dashboard" {
++  source          = "../../modules/dashboard"
++  project         = var.project
++  env             = var.env
++  region          = var.region
++  api_id          = module.api.id
++  jobs_queue_name = module.queue.jobs_queue_name
++  alarm_arn       = module.alerts.alarm_arn
++}
+diff --git a/infra/envs/dev/tests/dev.tftest.hcl b/infra/envs/dev/tests/dev.tftest.hcl
+index b808e02..652286f 100644
+--- a/infra/envs/dev/tests/dev.tftest.hcl
++++ b/infra/envs/dev/tests/dev.tftest.hcl
+@@ -89,9 +89,10 @@ run "api" {
+     condition = jsondecode(aws_iam_role_policy.api.policy).Statement == [
+       { Sid = "PresignUploads", Effect = "Allow", Action = "s3:PutObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
+       { Sid = "ReadResults", Effect = "Allow", Action = "dynamodb:GetItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
++      { Sid = "SendTraces", Effect = "Allow", Action = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"], Resource = "*", Condition = { StringEquals = { "aws:RequestedRegion" = "eu-west-3" } } },
+       { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-api-dev:*" },
+     ]
+-    error_message = "Section 3 rows 1, 4 and 6: fp-api may only presign uploads, read results and write its logs."
++    error_message = "Section 3 rows 1, 4, 6 and 11: fp-api may only presign uploads, read results, write its logs and send traces."
+   }
+ 
+   assert {
+@@ -239,9 +240,10 @@ run "worker" {
+       { Sid = "ReadUploads", Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
+       { Sid = "SaveResults", Effect = "Allow", Action = "dynamodb:PutItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
+       { Sid = "TakeJobs", Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev" },
++      { Sid = "SendTraces", Effect = "Allow", Action = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"], Resource = "*", Condition = { StringEquals = { "aws:RequestedRegion" = "eu-west-3" } } },
+       { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-worker-dev:*" },
+     ]
+-    error_message = "Section 3 rows 2 to 5: fp-worker may only read uploads, save results, take jobs and write its logs."
++    error_message = "Section 3 rows 2 to 5 and 11: fp-worker may only read uploads, save results, take jobs, write its logs and send traces."
+   }
+ 
+   assert {
+@@ -294,6 +296,34 @@ run "alerts" {
+   }
+ }
+ 
++run "dashboard" {
++  command = plan
++  module {
++    source = "../../modules/dashboard"
++  }
++  variables {
++    api_id          = "abc"
++    jobs_queue_name = "fp-jobs-dev"
++    alarm_arn       = "arn:aws:cloudwatch:eu-west-3:111111111111:alarm:fp-jobs-dlq-not-empty-dev"
++  }
++
++  assert {
++    condition = toset(flatten([
++      for w in jsondecode(aws_cloudwatch_dashboard.pipeline.dashboard_body).widgets : [for m in w.properties.metrics : join(" ", m)] if w.type == "metric"
++      ])) == toset([
++      "AWS/ApiGateway Count ApiId abc", "AWS/ApiGateway 4xx ApiId abc", "AWS/ApiGateway 5xx ApiId abc", "AWS/ApiGateway Latency ApiId abc",
++      "AWS/SQS ApproximateNumberOfMessagesVisible QueueName fp-jobs-dev", "AWS/SQS ApproximateAgeOfOldestMessage QueueName fp-jobs-dev",
++      "AWS/Lambda Invocations FunctionName fp-worker-dev", "AWS/Lambda Errors FunctionName fp-worker-dev", "AWS/Lambda Duration FunctionName fp-worker-dev",
++    ])
++    error_message = "The dashboard must show the API, the queue and the worker of this environment."
++  }
++
++  assert {
++    condition     = endswith(aws_cloudwatch_dashboard.pipeline.dashboard_name, "-dev")
++    error_message = "Section 3 row 9: CI may only manage names that end with the environment."
++  }
++}
++
+ run "whole_environment" {
+   command = plan
+ 
+diff --git a/infra/modules/README.md b/infra/modules/README.md
+index 39c524b..e463da6 100644
+--- a/infra/modules/README.md
++++ b/infra/modules/README.md
+@@ -13,4 +13,5 @@ Every module that creates a log group takes `log_retention_days` (SPEC C-2).
+ | `queue` | M2 | `fp-jobs` + DLQ (maxReceiveCount 3), queue policy for S3 notifications |
+ | `worker` | M2 | `fp-worker` Lambda, event source mapping, role, log group |
+ | `results` | M2 | `fp-results` DynamoDB table (on-demand) |
++| `dashboard` | M4 | CloudWatch dashboard for API, queue, worker and alarm |
+ | `alerts` | M3 | DLQ alarm (> 0), mails through the topic of `infra/bootstrap` |
+diff --git a/infra/modules/alerts/outputs.tf b/infra/modules/alerts/outputs.tf
+new file mode 100644
+index 0000000..fc6ce58
+--- /dev/null
++++ b/infra/modules/alerts/outputs.tf
+@@ -0,0 +1,3 @@
++output "alarm_arn" {
++  value = aws_cloudwatch_metric_alarm.dead_letters.arn
++}
+diff --git a/infra/modules/api/main.tf b/infra/modules/api/main.tf
+index b29f959..500e01a 100644
+--- a/infra/modules/api/main.tf
++++ b/infra/modules/api/main.tf
+@@ -16,7 +16,7 @@ resource "aws_cloudwatch_log_group" "api" {
+   retention_in_days = var.log_retention_days
+ }
+ 
+-# ---------- role: SPEC section 3 rows 1, 4 and 6, nothing else ----------
++# ---------- role: SPEC section 3 rows 1, 4, 6 and 11, nothing else ----------
+ resource "aws_iam_role" "api" {
+   name                 = local.name
+   path                 = "/${var.project}-workloads/"
+@@ -49,6 +49,13 @@ resource "aws_iam_role_policy" "api" {
+         Action   = "dynamodb:GetItem"
+         Resource = "arn:aws:dynamodb:${var.region}:${var.account_id}:table/${var.results_table}"
+       },
++      {
++        Sid       = "SendTraces"
++        Effect    = "Allow"
++        Action    = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
++        Resource  = "*" # IAM knows no resource for these actions, so the region is the only limit
++        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
++      },
+       {
+         Sid      = "WriteOwnLogs"
+         Effect   = "Allow"
+@@ -73,6 +80,10 @@ resource "aws_lambda_function" "api" {
+   memory_size      = 256
+   timeout          = 10
+ 
++  tracing_config {
++    mode = "Active"
++  }
++
+   environment {
+     variables = { UPLOAD_BUCKET = var.upload_bucket, RESULTS_TABLE = var.results_table }
+   }
+diff --git a/infra/modules/api/outputs.tf b/infra/modules/api/outputs.tf
+index 21325d0..9c83cf9 100644
+--- a/infra/modules/api/outputs.tf
++++ b/infra/modules/api/outputs.tf
+@@ -2,3 +2,7 @@ output "url" {
+   description = "Base URL of the HTTP API."
+   value       = aws_apigatewayv2_api.api.api_endpoint
+ }
++
++output "id" {
++  value = aws_apigatewayv2_api.api.id
++}
+diff --git a/infra/modules/dashboard/main.tf b/infra/modules/dashboard/main.tf
+new file mode 100644
+index 0000000..d5a7da9
+--- /dev/null
++++ b/infra/modules/dashboard/main.tf
+@@ -0,0 +1,45 @@
++# One page that answers: does it work, is it fast, is anything stuck? (SPEC M4)
++locals {
++  worker = ["AWS/Lambda", "FunctionName", "${var.project}-worker-${var.env}"]
++  api    = ["AWS/ApiGateway", "ApiId", var.api_id]
++
++  charts = [
++    { title = "API: requests and errors", stat = "Sum", lines = [["Count", local.api], ["4xx", local.api], ["5xx", local.api]] },
++    { title = "API: answer time in ms (slowest 5 %)", stat = "p95", lines = [["Latency", local.api]] },
++    { title = "Jobs waiting", stat = "Maximum", lines = [["ApproximateNumberOfMessagesVisible", ["AWS/SQS", "QueueName", var.jobs_queue_name]]] },
++    { title = "Oldest waiting job in seconds", stat = "Maximum", lines = [["ApproximateAgeOfOldestMessage", ["AWS/SQS", "QueueName", var.jobs_queue_name]]] },
++    { title = "Worker: runs and crashes", stat = "Sum", lines = [["Invocations", local.worker], ["Errors", local.worker]] },
++    { title = "Worker: run time in ms (slowest 5 %)", stat = "p95", lines = [["Duration", local.worker]] },
++  ]
++}
++
++resource "aws_cloudwatch_dashboard" "pipeline" {
++  dashboard_name = "${var.project}-pipeline-${var.env}"
++  dashboard_body = jsonencode({
++    widgets = concat(
++      [{
++        type       = "alarm"
++        x          = 0
++        y          = 0
++        width      = 24
++        height     = 2
++        properties = { title = "Failed files", alarms = [var.alarm_arn] }
++      }],
++      [for index, chart in local.charts : {
++        type   = "metric"
++        x      = index % 2 * 12
++        y      = 2 + floor(index / 2) * 6
++        width  = 12
++        height = 6
++        properties = {
++          title  = chart.title
++          region = var.region
++          stat   = chart.stat
++          period = 60
++          # CloudWatch wants [namespace, metric, dimension name, dimension value].
++          metrics = [for line in chart.lines : [line[1][0], line[0], line[1][1], line[1][2]]]
++        }
++      }]
++    )
++  })
++}
+diff --git a/infra/modules/dashboard/variables.tf b/infra/modules/dashboard/variables.tf
+new file mode 100644
+index 0000000..859a4d0
+--- /dev/null
++++ b/infra/modules/dashboard/variables.tf
+@@ -0,0 +1,24 @@
++variable "project" {
++  type = string
++}
++
++variable "env" {
++  type = string
++}
++
++variable "region" {
++  type = string
++}
++
++variable "api_id" {
++  type = string
++}
++
++variable "jobs_queue_name" {
++  type = string
++}
++
++variable "alarm_arn" {
++  description = "Alarm shown at the top of the page."
++  type        = string
++}
+diff --git a/infra/modules/dashboard/versions.tf b/infra/modules/dashboard/versions.tf
+new file mode 100644
+index 0000000..691becc
+--- /dev/null
++++ b/infra/modules/dashboard/versions.tf
+@@ -0,0 +1,10 @@
++terraform {
++  required_version = ">= 1.10.0"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "~> 6.0"
++    }
++  }
++}
+diff --git a/infra/modules/worker/main.tf b/infra/modules/worker/main.tf
+index f36e27d..86eb63d 100644
+--- a/infra/modules/worker/main.tf
++++ b/infra/modules/worker/main.tf
+@@ -16,7 +16,7 @@ resource "aws_cloudwatch_log_group" "worker" {
+   retention_in_days = var.log_retention_days
+ }
+ 
+-# ---------- role: SPEC section 3 rows 2 to 5, nothing else ----------
++# ---------- role: SPEC section 3 rows 2 to 5 and 11, nothing else ----------
+ resource "aws_iam_role" "worker" {
+   name                 = local.name
+   path                 = "/${var.project}-workloads/"
+@@ -55,6 +55,13 @@ resource "aws_iam_role_policy" "worker" {
+         Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"]
+         Resource = "arn:aws:sqs:${var.region}:${var.account_id}:${var.jobs_queue_name}"
+       },
++      {
++        Sid       = "SendTraces"
++        Effect    = "Allow"
++        Action    = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
++        Resource  = "*" # IAM knows no resource for these actions, so the region is the only limit
++        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
++      },
+       {
+         Sid      = "WriteOwnLogs"
+         Effect   = "Allow"
+@@ -79,6 +86,10 @@ resource "aws_lambda_function" "worker" {
+   memory_size      = 1024 # also buys CPU: the slowest 10 MB file must finish well inside the timeout
+   timeout          = var.timeout_seconds
+ 
++  tracing_config {
++    mode = "Active"
++  }
++
+   environment {
+     variables = { RESULTS_TABLE = var.results_table }
+   }
+diff --git a/scripts/check_pipeline.py b/scripts/check_pipeline.py
+index a712fbd..0d5aacf 100644
+--- a/scripts/check_pipeline.py
++++ b/scripts/check_pipeline.py
+@@ -1,7 +1,8 @@
+ """Live check of the whole pipeline in dev (SPEC AC-5, AC-6, AC-7), following docs/runbooks/dlq.md.
+ 
+-A good file gets a DONE result that the API returns. A disguised file gets FAILED, lands in the dead-letter
+-queue and raises the alarm (this sends a real alarm mail). Then the file is fixed and the job is sent again.
++A good file gets a DONE result that the API returns, and its steps show up in X-Ray. A disguised file gets
++FAILED, lands in the dead-letter queue and raises the alarm (this sends a real alarm mail). Then the file is
++fixed and the job is sent again.
+ 
+ Usage: AWS_PROFILE=fp python scripts/check_pipeline.py
+ Run it from the owner's laptop: it reads results and queues, which CI may not do. Takes 5 to 15 minutes.
+@@ -41,6 +42,8 @@ def main() -> int:
+     check("API returns the result", status == 200 and answer["sha256"] == item["sha256"])
+     check("API answers 404 for an unknown id", call_api(str(uuid.uuid4())) == (404, {"error": "not_found"}))
+ 
++    wait_for("X-Ray shows the steps of the good file", lambda: traces_of(good), 120)
++
+     bad = upload(bucket, str(uuid.uuid4()), b"this is not a picture", "image/png")
+     failed = wait_for("disguised file is FAILED", lambda: result_with(bad, "FAILED"), 30)
+     wait_for("AC-6 it reached the dead-letter queue", lambda: messages_in(dead_letters) == 1, 300)
+@@ -81,6 +84,14 @@ def mail_confirmed(account: str) -> bool:
+     return any(subscription["SubscriptionArn"].startswith(topic) for subscription in subscriptions)
+ 
+ 
++def traces_of(upload_id: str) -> list:
++    now = time.time()
++    answer = session.client("xray").get_trace_summaries(
++        StartTime=now - 600, EndTime=now, FilterExpression=f'annotation.upload_id = "{upload_id}"'
++    )
++    return answer["TraceSummaries"]
++
++
+ def alarm_state() -> str:
+     alarms = session.client("cloudwatch").describe_alarms(AlarmNames=[ALARM])["MetricAlarms"]
+     return alarms[0]["StateValue"]
+diff --git a/scripts/check_policies.py b/scripts/check_policies.py
+new file mode 100644
+index 0000000..28ca2ba
+--- /dev/null
++++ b/scripts/check_policies.py
+@@ -0,0 +1,70 @@
++"""Check every deployed policy of this project with IAM Access Analyzer (SPEC AC-2). Free, changes nothing.
++
++Usage: AWS_PROFILE=fp python scripts/check_policies.py
++"""
++
++import json
++import sys
++
++import boto3
++
++PREFIX = "fp-"
++FORBIDDEN = {"ERROR", "SECURITY_WARNING"}
++
++session = boto3.Session()
++iam, s3, sqs, sns = (session.client(name) for name in ("iam", "s3", "sqs", "sns"))
++
++
++def deployed_policies():
++    """Yield (name, policy text, kind, resource type) for everything named fp-*."""
++    for page in iam.get_paginator("list_roles").paginate():
++        for role in page["Roles"]:
++            name = role["RoleName"]
++            if not name.startswith(PREFIX):
++                continue
++            trust = json.dumps(role["AssumeRolePolicyDocument"])
++            yield f"trust of {name}", trust, "RESOURCE_POLICY", "AWS::IAM::AssumeRolePolicyDocument"
++            for policy in iam.list_role_policies(RoleName=name)["PolicyNames"]:
++                document = iam.get_role_policy(RoleName=name, PolicyName=policy)["PolicyDocument"]
++                yield f"{name}/{policy}", json.dumps(document), "IDENTITY_POLICY", None
++    for page in iam.get_paginator("list_policies").paginate(Scope="Local"):
++        for policy in page["Policies"]:
++            if policy["PolicyName"].startswith(PREFIX):
++                version = iam.get_policy_version(
++                    PolicyArn=policy["Arn"], VersionId=policy["DefaultVersionId"]
++                )
++                document = version["PolicyVersion"]["Document"]
++                yield policy["PolicyName"], json.dumps(document), "IDENTITY_POLICY", None
++    for bucket in s3.list_buckets()["Buckets"]:
++        if bucket["Name"].startswith(PREFIX):
++            text = s3.get_bucket_policy(Bucket=bucket["Name"])["Policy"]
++            yield f"bucket {bucket['Name']}", text, "RESOURCE_POLICY", "AWS::S3::Bucket"
++    for url in sqs.list_queues(QueueNamePrefix=PREFIX).get("QueueUrls", []):
++        text = sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["Policy"])["Attributes"]["Policy"]
++        yield f"queue {url.rsplit('/', 1)[1]}", text, "RESOURCE_POLICY", None
++    for topic in sns.list_topics()["Topics"]:
++        name = topic["TopicArn"].rsplit(":", 1)[1]
++        if name.startswith(PREFIX):
++            text = sns.get_topic_attributes(TopicArn=topic["TopicArn"])["Attributes"]["Policy"]
++            yield f"topic {name}", text, "RESOURCE_POLICY", None
++
++
++def main() -> int:
++    analyzer = session.client("accessanalyzer")
++    all_ok = True
++    for name, text, kind, resource_type in deployed_policies():
++        extra = {"validatePolicyResourceType": resource_type} if resource_type else {}
++        pages = analyzer.get_paginator("validate_policy").paginate(
++            policyDocument=text, policyType=kind, **extra
++        )
++        findings = [finding for page in pages for finding in page["findings"]]
++        ok = not any(finding["findingType"] in FORBIDDEN for finding in findings)
++        all_ok = all_ok and ok
++        print(f"{'PASS' if ok else 'FAIL'}  {name}")
++        for finding in findings:
++            print(f"      {finding['findingType']} {finding['issueCode']}: {finding['findingDetails']}")
++    return 0 if all_ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/scripts/cost_report.py b/scripts/cost_report.py
+new file mode 100644
+index 0000000..4af4a7e
+--- /dev/null
++++ b/scripts/cost_report.py
+@@ -0,0 +1,33 @@
++"""Show what this AWS account really costs (SPEC section 4). Free: it does not use the paid Cost Explorer API.
++
++Usage: AWS_PROFILE=fp python scripts/cost_report.py
++"""
++
++import boto3
++
++session = boto3.Session()
++
++
++def main() -> None:
++    account = session.client("sts").get_caller_identity()["Account"]
++
++    plan = session.client("freetier", region_name="us-east-1").get_account_plan_state()
++    credits_left = plan.get("accountPlanRemainingCredits", {})
++    print(f"Plan: {plan['accountPlanType']}, ends {plan.get('accountPlanExpirationDate', 'never')}")
++    print(f"Credits left: {credits_left.get('amount', 0)} {credits_left.get('unit', '')}")
++
++    budget = session.client("budgets").describe_budget(AccountId=account, BudgetName="fp-monthly")["Budget"]
++    spent = budget["CalculatedSpend"]["ActualSpend"]
++    limit = budget["BudgetLimit"]
++    print(f"This month before credits: {spent['Amount']} {spent['Unit']} of {limit['Amount']}")
++
++    print("Free amounts used this month:")
++    pages = session.client("freetier", region_name="us-east-1").get_paginator("get_free_tier_usage")
++    for page in pages.paginate():
++        for usage in page["freeTierUsages"]:
++            used, allowed = usage["actualUsageAmount"], usage["limit"]
++            print(f"  {usage['service']}, {usage['usageType']}: {used:g} of {allowed:g} {usage['unit']}")
++
++
++if __name__ == "__main__":
++    main()
+
+=== TERRAFORM PLAN (raw) ===
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+  ~ update in-place
+
+Terraform will perform the following actions:
+
+  # module.api.aws_iam_role_policy.api will be updated in-place
+  ~ resource "aws_iam_role_policy" "api" {
+        id          = "fp-api-dev:presign-and-log"
+        name        = "presign-and-log"
+      ~ policy      = jsonencode(
+          ~ {
+              ~ Statement = [
+                    # (1 unchanged element hidden)
+                    {
+                        Action   = "dynamodb:GetItem"
+                        Effect   = "Allow"
+                        Resource = "arn:aws:dynamodb:eu-west-3:291197650346:table/fp-results-dev"
+                        Sid      = "ReadResults"
+                    },
+                  + {
+                      + Action    = [
+                          + "xray:PutTraceSegments",
+                          + "xray:PutTelemetryRecords",
+                        ]
+                      + Condition = {
+                          + StringEquals = {
+                              + "aws:RequestedRegion" = "eu-west-3"
+                            }
+                        }
+                      + Effect    = "Allow"
+                      + Resource  = "*"
+                      + Sid       = "SendTraces"
+                    },
+                    {
+                        Action   = [
+                            "logs:CreateLogStream",
+                            "logs:PutLogEvents",
+                        ]
+                        Effect   = "Allow"
+                        Resource = "arn:aws:logs:eu-west-3:291197650346:log-group:/aws/lambda/fp-api-dev:*"
+                        Sid      = "WriteOwnLogs"
+                    },
+                ]
+                # (1 unchanged attribute hidden)
+            }
+        )
+        # (2 unchanged attributes hidden)
+    }
+
+  # module.api.aws_lambda_function.api will be updated in-place
+  ~ resource "aws_lambda_function" "api" {
+        id                             = "fp-api-dev"
+      ~ last_modified                  = "2026-12-29T20:20:01.000+0000" -> (known after apply)
+      ~ source_code_hash               = "xFoUc++qcAA36MEsp7qNoarV1pSJgEcA0Zb25s1K0jM=" -> "UuDhD5wjsJ/grUzvpWZYyL/OzWFgtUhgdwYkJkQKvqw="
+        tags                           = {}
+        # (30 unchanged attributes hidden)
+
+      ~ tracing_config {
+          ~ mode = "PassThrough" -> "Active"
+        }
+
+        # (3 unchanged blocks hidden)
+    }
+
+  # module.dashboard.aws_cloudwatch_dashboard.pipeline will be created
+  + resource "aws_cloudwatch_dashboard" "pipeline" {
+      + dashboard_arn  = (known after apply)
+      + dashboard_body = jsonencode(
+            {
+              + widgets = [
+                  + {
+                      + height     = 2
+                      + properties = {
+                          + alarms = [
+                              + "arn:aws:cloudwatch:eu-west-3:291197650346:alarm:fp-jobs-dlq-not-empty-dev",
+                            ]
+                          + title  = "Failed files"
+                        }
+                      + type       = "alarm"
+                      + width      = 24
+                      + x          = 0
+                      + y          = 0
+                    },
+                  + {
+                      + height     = 6
+                      + properties = {
+                          + metrics = [
+                              + [
+                                  + "AWS/ApiGateway",
+                                  + "Count",
+                                  + "ApiId",
+                                  + "ydkc2y3x8j",
+                                ],
+                              + [
+                                  + "AWS/ApiGateway",
+                                  + "4xx",
+                                  + "ApiId",
+                                  + "ydkc2y3x8j",
+                                ],
+                              + [
+                                  + "AWS/ApiGateway",
+                                  + "5xx",
+                                  + "ApiId",
+                                  + "ydkc2y3x8j",
+                                ],
+                            ]
+                          + period  = 60
+                          + region  = "eu-west-3"
+                          + stat    = "Sum"
+                          + title   = "API: requests and errors"
+                        }
+                      + type       = "metric"
+                      + width      = 12
+                      + x          = 0
+                      + y          = 2
+                    },
+                  + {
+                      + height     = 6
+                      + properties = {
+                          + metrics = [
+                              + [
+                                  + "AWS/ApiGateway",
+                                  + "Latency",
+                                  + "ApiId",
+                                  + "ydkc2y3x8j",
+                                ],
+                            ]
+                          + period  = 60
+                          + region  = "eu-west-3"
+                          + stat    = "p95"
+                          + title   = "API: answer time in ms (slowest 5 %)"
+                        }
+                      + type       = "metric"
+                      + width      = 12
+                      + x          = 12
+                      + y          = 2
+                    },
+                  + {
+                      + height     = 6
+                      + properties = {
+                          + metrics = [
+                              + [
+                                  + "AWS/SQS",
+                                  + "ApproximateNumberOfMessagesVisible",
+                                  + "QueueName",
+                                  + "fp-jobs-dev",
+                                ],
+                            ]
+                          + period  = 60
+                          + region  = "eu-west-3"
+                          + stat    = "Maximum"
+                          + title   = "Jobs waiting"
+                        }
+                      + type       = "metric"
+                      + width      = 12
+                      + x          = 0
+                      + y          = 8
+                    },
+                  + {
+                      + height     = 6
+                      + properties = {
+                          + metrics = [
+                              + [
+                                  + "AWS/SQS",
+                                  + "ApproximateAgeOfOldestMessage",
+                                  + "QueueName",
+                                  + "fp-jobs-dev",
+                                ],
+                            ]
+                          + period  = 60
+                          + region  = "eu-west-3"
+                          + stat    = "Maximum"
+                          + title   = "Oldest waiting job in seconds"
+                        }
+                      + type       = "metric"
+                      + width      = 12
+                      + x          = 12
+                      + y          = 8
+                    },
+                  + {
+                      + height     = 6
+                      + properties = {
+                          + metrics = [
+                              + [
+                                  + "AWS/Lambda",
+                                  + "Invocations",
+                                  + "FunctionName",
+                                  + "fp-worker-dev",
+                                ],
+                              + [
+                                  + "AWS/Lambda",
+                                  + "Errors",
+                                  + "FunctionName",
+                                  + "fp-worker-dev",
+                                ],
+                            ]
+                          + period  = 60
+                          + region  = "eu-west-3"
+                          + stat    = "Sum"
+                          + title   = "Worker: runs and crashes"
+                        }
+                      + type       = "metric"
+                      + width      = 12
+                      + x          = 0
+                      + y          = 14
+                    },
+                  + {
+                      + height     = 6
+                      + properties = {
+                          + metrics = [
+                              + [
+                                  + "AWS/Lambda",
+                                  + "Duration",
+                                  + "FunctionName",
+                                  + "fp-worker-dev",
+                                ],
+                            ]
+                          + period  = 60
+                          + region  = "eu-west-3"
+                          + stat    = "p95"
+                          + title   = "Worker: run time in ms (slowest 5 %)"
+                        }
+                      + type       = "metric"
+                      + width      = 12
+                      + x          = 12
+                      + y          = 14
+                    },
+                ]
+            }
+        )
+      + dashboard_name = "fp-pipeline-dev"
+      + id             = (known after apply)
+      + region         = "eu-west-3"
+    }
+
+  # module.worker.aws_iam_role_policy.worker will be updated in-place
+  ~ resource "aws_iam_role_policy" "worker" {
+        id          = "fp-worker-dev:process-uploads"
+        name        = "process-uploads"
+      ~ policy      = jsonencode(
+          ~ {
+              ~ Statement = [
+                    # (2 unchanged elements hidden)
+                    {
+                        Action   = [
+                            "sqs:ReceiveMessage",
+                            "sqs:DeleteMessage",
+                            "sqs:GetQueueAttributes",
+                            "sqs:ChangeMessageVisibility",
+                        ]
+                        Effect   = "Allow"
+                        Resource = "arn:aws:sqs:eu-west-3:291197650346:fp-jobs-dev"
+                        Sid      = "TakeJobs"
+                    },
+                  + {
+                      + Action    = [
+                          + "xray:PutTraceSegments",
+                          + "xray:PutTelemetryRecords",
+                        ]
+                      + Condition = {
+                          + StringEquals = {
+                              + "aws:RequestedRegion" = "eu-west-3"
+                            }
+                        }
+                      + Effect    = "Allow"
+                      + Resource  = "*"
+                      + Sid       = "SendTraces"
+                    },
+                    {
+                        Action   = [
+                            "logs:CreateLogStream",
+                            "logs:PutLogEvents",
+                        ]
+                        Effect   = "Allow"
+                        Resource = "arn:aws:logs:eu-west-3:291197650346:log-group:/aws/lambda/fp-worker-dev:*"
+                        Sid      = "WriteOwnLogs"
+                    },
+                ]
+                # (1 unchanged attribute hidden)
+            }
+        )
+        # (2 unchanged attributes hidden)
+    }
+
+  # module.worker.aws_lambda_function.worker will be updated in-place
+  ~ resource "aws_lambda_function" "worker" {
+        id                             = "fp-worker-dev"
+      ~ last_modified                  = "2026-12-29T20:19:55.000+0000" -> (known after apply)
+      ~ source_code_hash               = "xFoUc++qcAA36MEsp7qNoarV1pSJgEcA0Zb25s1K0jM=" -> "UuDhD5wjsJ/grUzvpWZYyL/OzWFgtUhgdwYkJkQKvqw="
+        tags                           = {}
+        # (30 unchanged attributes hidden)
+
+      ~ tracing_config {
+          ~ mode = "PassThrough" -> "Active"
+        }
+
+        # (3 unchanged blocks hidden)
+    }
+
+Plan: 1 to add, 4 to change, 0 to destroy.
+
+=== SCANNER OUTPUT (raw: checkov --config-file .checkov.yaml) ===
+terraform scan results:
+
+Passed checks: 129, Failed checks: 0, Skipped checks: 13
+
+
+
+=== OPEN QUESTIONS ===
+1. Can tracing ever make an upload, a job or an API answer fail or get noticeably slower?
+2. Does anything other than step names, times and the upload id reach X-Ray?
+3. Can xray:PutTraceSegments on * be used for something harmful, and is the region condition effective?
+4. Which part of the pipeline can break without the dashboard or the alarm showing it?
+5. Does scripts/check_policies.py miss any policy of this project (SPEC AC-2)?
+6. Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has lambda:UpdateFunctionConfiguration, and this change adds the dashboard actions and the tracing actions in the boundary.

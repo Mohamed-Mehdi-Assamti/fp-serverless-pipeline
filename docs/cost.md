@@ -24,6 +24,13 @@ that each wait 20 seconds, about 650,000 requests a month. Check it against the 
 | Alarm mails | first 1,000 a month free, then 2 USD per 100,000 | 0 |
 | Reading results | 0.1487 USD per million table reads, plus the API of M1 | under 0.01 USD |
 
+## M4: dashboard and tracing
+
+| Part | Price | Quiet month |
+|---|---|---|
+| Dashboard | first 3 free (up to 50 metrics each) | 0 |
+| X-Ray traces | first 100,000 a month free, then 5 USD per million | 0 |
+
 ## Worst case
 
 `maximum_concurrency = 2` caps the worker. Two workers busy for a whole month are 5.2 million seconds, about

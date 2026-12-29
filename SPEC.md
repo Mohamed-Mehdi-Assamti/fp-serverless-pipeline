@@ -63,6 +63,7 @@ A permission that is not in this table is a finding.
 | 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
 | 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`); execute-api:Invoke on `POST /uploads` for the smoke test | `fp-*-<env>` only (exception: API Gateway routes, integrations, stages and tags are limited by region and path, IAM has no name condition for them; Lambda event source mappings have random ids, so they are limited by function name and their tags by account only); trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
 | 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
+| 11 | Lambda roles `fp-*-<env>` | xray:PutTraceSegments, xray:PutTelemetryRecords | `*`, only in the project region (IAM has no resource for these actions) |
 
 ## 4. Cost ceiling
 

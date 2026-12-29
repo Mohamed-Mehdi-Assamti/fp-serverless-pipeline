@@ -16,7 +16,7 @@ resource "aws_cloudwatch_log_group" "api" {
   retention_in_days = var.log_retention_days
 }
 
-# ---------- role: SPEC section 3 rows 1, 4 and 6, nothing else ----------
+# ---------- role: SPEC section 3 rows 1, 4, 6 and 11, nothing else ----------
 resource "aws_iam_role" "api" {
   name                 = local.name
   path                 = "/${var.project}-workloads/"
@@ -50,6 +50,13 @@ resource "aws_iam_role_policy" "api" {
         Resource = "arn:aws:dynamodb:${var.region}:${var.account_id}:table/${var.results_table}"
       },
       {
+        Sid       = "SendTraces"
+        Effect    = "Allow"
+        Action    = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+        Resource  = "*" # IAM knows no resource for these actions, so the region is the only limit
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
+      },
+      {
         Sid      = "WriteOwnLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
@@ -72,6 +79,10 @@ resource "aws_lambda_function" "api" {
   source_code_hash = data.archive_file.code.output_base64sha256
   memory_size      = 256
   timeout          = 10
+
+  tracing_config {
+    mode = "Active"
+  }
 
   environment {
     variables = { UPLOAD_BUCKET = var.upload_bucket, RESULTS_TABLE = var.results_table }

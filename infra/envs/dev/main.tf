@@ -73,3 +73,13 @@ module "alerts" {
   dead_letter_queue_name = module.queue.dead_letter_queue_name
   alerts_topic_arn       = local.alerts_topic_arn
 }
+
+module "dashboard" {
+  source          = "../../modules/dashboard"
+  project         = var.project
+  env             = var.env
+  region          = var.region
+  api_id          = module.api.id
+  jobs_queue_name = module.queue.jobs_queue_name
+  alarm_arn       = module.alerts.alarm_arn
+}

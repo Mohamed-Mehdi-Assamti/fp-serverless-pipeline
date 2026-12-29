@@ -16,7 +16,7 @@ resource "aws_cloudwatch_log_group" "worker" {
   retention_in_days = var.log_retention_days
 }
 
-# ---------- role: SPEC section 3 rows 2 to 5, nothing else ----------
+# ---------- role: SPEC section 3 rows 2 to 5 and 11, nothing else ----------
 resource "aws_iam_role" "worker" {
   name                 = local.name
   path                 = "/${var.project}-workloads/"
@@ -56,6 +56,13 @@ resource "aws_iam_role_policy" "worker" {
         Resource = "arn:aws:sqs:${var.region}:${var.account_id}:${var.jobs_queue_name}"
       },
       {
+        Sid       = "SendTraces"
+        Effect    = "Allow"
+        Action    = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+        Resource  = "*" # IAM knows no resource for these actions, so the region is the only limit
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
+      },
+      {
         Sid      = "WriteOwnLogs"
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
@@ -78,6 +85,10 @@ resource "aws_lambda_function" "worker" {
   source_code_hash = data.archive_file.code.output_base64sha256
   memory_size      = 1024 # also buys CPU: the slowest 10 MB file must finish well inside the timeout
   timeout          = var.timeout_seconds
+
+  tracing_config {
+    mode = "Active"
+  }
 
   environment {
     variables = { RESULTS_TABLE = var.results_table }

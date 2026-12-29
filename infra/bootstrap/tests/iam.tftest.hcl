@@ -84,14 +84,17 @@ run "boundary" {
       "s3:GetObject", "s3:PutObject",
       "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility",
       "dynamodb:GetItem", "dynamodb:PutItem",
-      "logs:CreateLogStream", "logs:PutLogEvents"
+      "logs:CreateLogStream", "logs:PutLogEvents",
+      "xray:PutTraceSegments", "xray:PutTelemetryRecords"
     ])
-    error_message = "Rows 1-6: the boundary must hold exactly the actions listed in SPEC section 3."
+    error_message = "Rows 1-6 and 11: the boundary must hold exactly the actions listed in SPEC section 3."
   }
 
   assert {
-    condition     = !strcontains(aws_iam_policy.workload_boundary.policy, "tfstate") && !strcontains(aws_iam_policy.workload_boundary.policy, "\"*\"")
-    error_message = "The boundary must not reach the state bucket or use a bare * resource."
+    condition = !strcontains(aws_iam_policy.workload_boundary.policy, "tfstate") && [
+      for s in jsondecode(aws_iam_policy.workload_boundary.policy).Statement : [s.Sid, s.Condition.StringEquals["aws:RequestedRegion"]] if s.Resource == "*"
+    ] == [["Traces", "eu-west-3"]]
+    error_message = "The boundary must not reach the state bucket. Only traces may use a bare * resource, and only in our region."
   }
 }
 

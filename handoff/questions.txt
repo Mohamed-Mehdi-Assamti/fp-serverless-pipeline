@@ -1,6 +1,6 @@
-Can anyone who is not a signed caller of this AWS account read a result, or learn that an upload id exists?
-Can a failed job reach the dead-letter queue without an alarm mail to the owner?
-Can the owner's email address leak through the repository, a pull request, a plan comment or a CI log?
-If someone follows docs/runbooks/dlq.md step by step, does any command fail, lose a job or do more than the text says?
-Does scripts/check_pipeline.py really prove AC-7, or could it pass without the old job being processed again?
-Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sns Create/Delete/Get/SetTopicAttributes, Subscribe/Unsubscribe, Get/SetSubscriptionAttributes, ListSubscriptionsByTopic and tags; cloudwatch PutMetricAlarm/DeleteAlarms/DescribeAlarms and tags; apigateway routes; lambda Add/RemovePermission.
+Can tracing ever make an upload, a job or an API answer fail or get noticeably slower?
+Does anything other than step names, times and the upload id reach X-Ray?
+Can xray:PutTraceSegments on * be used for something harmful, and is the region condition effective?
+Which part of the pipeline can break without the dashboard or the alarm showing it?
+Does scripts/check_policies.py miss any policy of this project (SPEC AC-2)?
+Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has lambda:UpdateFunctionConfiguration, and this change adds the dashboard actions and the tracing actions in the boundary.

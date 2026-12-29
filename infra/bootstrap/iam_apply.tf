@@ -15,7 +15,7 @@ locals {
 }
 
 # ---------- permissions boundary every workload role must carry ----------
-# Exactly the actions of SPEC section 3 rows 1-6. X-Ray tracing (M4) needs a SPEC row first.
+# Exactly the actions of SPEC section 3 rows 1-6 and 11.
 resource "aws_iam_policy" "workload_boundary" {
   name        = "${local.p}-workload-boundary"
   description = "Ceiling for any role the apply role creates. Prevents privilege escalation."
@@ -45,6 +45,13 @@ resource "aws_iam_policy" "workload_boundary" {
         Effect   = "Allow"
         Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
         Resource = "arn:aws:logs:*:${local.acct}:log-group:/aws/lambda/${local.p}-*:*"
+      },
+      {
+        Sid       = "Traces"
+        Effect    = "Allow"
+        Action    = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+        Resource  = "*" # IAM knows no resource for these actions
+        Condition = { StringEquals = { "aws:RequestedRegion" = var.region } }
       }
     ]
   })
@@ -226,6 +233,12 @@ data "aws_iam_policy_document" "apply" {
     sid       = "DescribeAlarms"
     actions   = ["cloudwatch:DescribeAlarms"]
     resources = ["arn:aws:cloudwatch:*:${local.acct}:alarm:*"]
+  }
+
+  statement {
+    sid       = "Dashboards"
+    actions   = ["cloudwatch:PutDashboard", "cloudwatch:GetDashboard", "cloudwatch:DeleteDashboards"]
+    resources = ["arn:aws:cloudwatch::${local.acct}:dashboard/${local.p}-*-${each.key}"]
   }
 
   statement {

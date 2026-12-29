@@ -1,7 +1,8 @@
 """Live check of the whole pipeline in dev (SPEC AC-5, AC-6, AC-7), following docs/runbooks/dlq.md.
 
-A good file gets a DONE result that the API returns. A disguised file gets FAILED, lands in the dead-letter
-queue and raises the alarm (this sends a real alarm mail). Then the file is fixed and the job is sent again.
+A good file gets a DONE result that the API returns, and its steps show up in X-Ray. A disguised file gets
+FAILED, lands in the dead-letter queue and raises the alarm (this sends a real alarm mail). Then the file is
+fixed and the job is sent again.
 
 Usage: AWS_PROFILE=fp python scripts/check_pipeline.py
 Run it from the owner's laptop: it reads results and queues, which CI may not do. Takes 5 to 15 minutes.
@@ -41,6 +42,8 @@ def main() -> int:
     check("API returns the result", status == 200 and answer["sha256"] == item["sha256"])
     check("API answers 404 for an unknown id", call_api(str(uuid.uuid4())) == (404, {"error": "not_found"}))
 
+    wait_for("X-Ray shows the steps of the good file", lambda: traces_of(good), 120)
+
     bad = upload(bucket, str(uuid.uuid4()), b"this is not a picture", "image/png")
     failed = wait_for("disguised file is FAILED", lambda: result_with(bad, "FAILED"), 30)
     wait_for("AC-6 it reached the dead-letter queue", lambda: messages_in(dead_letters) == 1, 300)
@@ -79,6 +82,14 @@ def mail_confirmed(account: str) -> bool:
     topic = f"arn:aws:sns:{session.region_name}:{account}:fp-alerts"
     subscriptions = session.client("sns").list_subscriptions_by_topic(TopicArn=topic)["Subscriptions"]
     return any(subscription["SubscriptionArn"].startswith(topic) for subscription in subscriptions)
+
+
+def traces_of(upload_id: str) -> list:
+    now = time.time()
+    answer = session.client("xray").get_trace_summaries(
+        StartTime=now - 600, EndTime=now, FilterExpression=f'annotation.upload_id = "{upload_id}"'
+    )
+    return answer["TraceSummaries"]
 
 
 def alarm_state() -> str:

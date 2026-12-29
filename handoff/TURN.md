@@ -6,7 +6,7 @@
 | Round | R2 done, fixes in |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | M1 ready to deploy. Order: apply infra/bootstrap from the laptop first, then merge, then approve the `dev` deploy |
+| Status | M1 live in dev since 2026-12-29: AC-3 and AC-4 proven by the 9 smoke checks (Actions run 52582944290). Next: M2 |
 | Last round | R2 — M1 upload API, 10 findings, see handoff/R2/review-R2.md |
 
 ## Round procedure

@@ -107,7 +107,7 @@ IAM claims were checked against AWS's service reference (servicereference.us-eas
 
 | ID | Action | Evidence |
 |----|--------|----------|
-| R2-01 | rebutted | AWS lists `apigateway:Request/ApiName` on `/apis` and `apigateway:Resource/ApiName` on `/apis/*`. To be confirmed live with `accessanalyzer validate-policy` and the first deploy |
+| R2-01 | rebutted | AWS lists `apigateway:Request/ApiName` on `/apis` and `apigateway:Resource/ApiName` on `/apis/*`. Confirmed live 2026-12-29: `accessanalyzer validate-policy` returned no findings and the CI role created `fp-api-dev` under this condition |
 | R2-02 | fixed in part, exception recorded | Region pinned on all five statements. AWS docs do not say HTTP API routes, integrations or stages inherit the API's tags, so tag conditions could block every deploy. Exception written in SPEC section 3 row 9; the account holds only this project |
 | R2-03 | fixed | Valid: the throttle does not see reused links. Route now needs IAM-signed requests (owner decision); tests `api`, smoke check "unsigned caller gets no link"; threat model T7 |
 | R2-04 | fixed in part | Smoke test uses only Python and curl, nothing is installed next to the credentials. SHA pinning deferred to M4: the actions in the credentialed jobs come from GitHub, HashiCorp and AWS |

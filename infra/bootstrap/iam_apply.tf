@@ -167,6 +167,14 @@ data "aws_iam_policy_document" "apply" {
     resources = ["arn:aws:apigateway:${var.region}::/tags/*"]
   }
 
+  # AWS checks these two when a stage is created with tags, but does not list them in its IAM reference
+  # (first deploy, 2026-12-29: AccessDenied on apigateway:TagResource). A policy linter may call them unknown.
+  statement {
+    sid       = "TagHttpApiStages"
+    actions   = ["apigateway:TagResource", "apigateway:UntagResource"]
+    resources = ["arn:aws:apigateway:${var.region}::/apis/*/stages*"]
+  }
+
   # The smoke test after a deploy calls our one route. It returns an upload link, never stored data.
   statement {
     sid       = "SmokeTestUploadRoute"

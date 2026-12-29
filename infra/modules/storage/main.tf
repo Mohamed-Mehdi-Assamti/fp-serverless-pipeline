@@ -1,5 +1,6 @@
 # Upload bucket (SPEC C-7, AC-3). Files arrive only through presigned POSTs and expire after 7 days.
 resource "aws_s3_bucket" "uploads" {
+  #checkov:skip=CKV2_AWS_62:Notifications to the job queue arrive in M2. Remove this line then.
   #checkov:skip=CKV_AWS_21:Versioning would keep hidden copies of short-lived uploads past the 7-day expiry (SPEC C-7).
   bucket        = "${var.project}-uploads-${var.account_id}-${var.env}"
   force_destroy = var.force_destroy

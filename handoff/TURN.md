@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Milestone | M1 — upload bucket + presign API |
-| Round | R2, waiting for review |
+| Round | R2 done, fixes in |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | M0 done (AC-8 shown on PR 1). M1 code written, nothing deployed yet |
-| Last round | R1 — infra/bootstrap, 14 findings, see handoff/R1/review-R1.md |
+| Status | M1 ready to deploy. Order: apply infra/bootstrap from the laptop first, then merge, then approve the `dev` deploy |
+| Last round | R2 — M1 upload API, 10 findings, see handoff/R2/review-R2.md |
 
 ## Round procedure
 1. Owner updates SPEC.md / this file.

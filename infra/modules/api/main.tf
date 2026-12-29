@@ -1,4 +1,4 @@
-# Public upload API: HTTP API -> Lambda "fp-api" -> presigned S3 POST (SPEC section 2, C-3).
+# Upload API, signed callers only: HTTP API -> Lambda "fp-api" -> presigned S3 POST (SPEC section 2, C-3).
 locals {
   name = "${var.project}-api-${var.env}"
 }
@@ -54,6 +54,8 @@ resource "aws_iam_role_policy" "api" {
 }
 
 resource "aws_lambda_function" "api" {
+  #checkov:skip=CKV_AWS_115:New accounts have too little quota to reserve any. The API throttle limits load.
+  #checkov:skip=CKV_AWS_173:The only variable is a bucket name, no secret.
   #checkov:skip=CKV_AWS_116:Called synchronously by API Gateway. A dead-letter queue only applies to async calls.
   function_name    = local.name
   role             = aws_iam_role.api.arn
@@ -86,10 +88,10 @@ resource "aws_apigatewayv2_integration" "api" {
 }
 
 resource "aws_apigatewayv2_route" "create_upload" {
-  #checkov:skip=CKV_AWS_309:Public by design: user accounts are a non-goal (SPEC section 1). The throttle below limits abuse.
-  api_id    = aws_apigatewayv2_api.api.id
-  route_key = "POST /uploads"
-  target    = "integrations/${aws_apigatewayv2_integration.api.id}"
+  api_id             = aws_apigatewayv2_api.api.id
+  route_key          = "POST /uploads"
+  target             = "integrations/${aws_apigatewayv2_integration.api.id}"
+  authorization_type = "AWS_IAM" # a link can be reused until it expires, so strangers must not get one
 }
 
 resource "aws_apigatewayv2_stage" "default" {
@@ -98,7 +100,7 @@ resource "aws_apigatewayv2_stage" "default" {
   name        = "$default"
   auto_deploy = true
 
-  # Cost guard: the API is public, so extra requests get HTTP 429 before they reach Lambda.
+  # Cost guard: extra requests get HTTP 429 before they reach Lambda.
   default_route_settings {
     throttling_rate_limit  = var.requests_per_second
     throttling_burst_limit = var.request_burst

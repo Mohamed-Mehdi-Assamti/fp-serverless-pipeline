@@ -27,16 +27,18 @@ def call(body, **extra):
     return response["statusCode"], json.loads(response["body"])
 
 
-def test_returns_a_presigned_post_with_the_spec_limits():
-    status, body = call('{"content_type": "image/png"}')
+@pytest.mark.parametrize("content_type", ["image/png", "image/jpeg", "application/pdf", "text/csv"])
+def test_returns_a_presigned_post_with_the_spec_limits(content_type):
+    status, body = call(json.dumps({"content_type": content_type}))
     fields = body["upload"]["fields"]
     policy = json.loads(base64.b64decode(fields["policy"]))["conditions"]
 
     assert status == 201
+    assert body["expires_in"] == 300
     assert body["upload"]["url"] == "https://fp-uploads-111111111111-dev.s3.eu-west-3.amazonaws.com/"
     assert fields["key"] == f"incoming/{body['upload_id']}"
     assert ["content-length-range", 1, 10 * MB] in policy
-    assert {"Content-Type": "image/png"} in policy
+    assert {"Content-Type": content_type} in policy
     assert {"key": fields["key"]} in policy
     assert {"bucket": "fp-uploads-111111111111-dev"} in policy
 

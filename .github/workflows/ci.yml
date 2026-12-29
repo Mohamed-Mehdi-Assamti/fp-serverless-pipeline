@@ -129,7 +129,7 @@ jobs:
 
   apply:
     # Runs after a merge to main and waits for the owner's approval (GitHub environment "dev").
-    if: github.event_name == 'push' && vars.TF_STATE_BUCKET != ''
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.TF_STATE_BUCKET != ''
     needs: [lint, validate, security, test]
     runs-on: ubuntu-latest
     environment: dev
@@ -161,10 +161,5 @@ jobs:
           terraform init -input=false -backend-config=backend.hcl
           terraform apply -input=false -no-color -lock-timeout=60s -auto-approve
           echo "API_URL=$(terraform output -raw api_url)" >> "$GITHUB_ENV"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: smoke test the live API (SPEC AC-4)
-        run: |
-          pip install urllib3
-          python scripts/smoke_upload.py "$API_URL"
+      - name: smoke test the live API (SPEC AC-3, AC-4)
+        run: python3 scripts/smoke_upload.py "$API_URL"

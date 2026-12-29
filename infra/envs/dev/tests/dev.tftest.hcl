@@ -153,7 +153,7 @@ run "queue" {
   }
 
   assert {
-    condition = jsondecode(aws_sqs_queue_policy.jobs.policy).Statement == [{
+    condition = jsondecode(aws_sqs_queue_policy.jobs.policy).Statement[0] == {
       Sid       = "OnlyOurUploadBucket"
       Effect    = "Allow"
       Principal = { Service = "s3.amazonaws.com" }
@@ -163,13 +163,56 @@ run "queue" {
         ArnEquals    = { "aws:SourceArn" = "arn:aws:s3:::fp-uploads-111111111111-dev" }
         StringEquals = { "aws:SourceAccount" = "111111111111" }
       }
-    }]
+    }
     error_message = "Section 3 row 7: only our upload bucket may send jobs."
   }
 
   assert {
     condition     = one(aws_s3_bucket_notification.uploads.queue).filter_prefix == "incoming/"
     error_message = "Only files under incoming/ may become jobs."
+  }
+
+  assert {
+    condition = alltrue([
+      for policy in [aws_sqs_queue_policy.jobs.policy, aws_sqs_queue_policy.dead_letters.policy] :
+      one([for s in jsondecode(policy).Statement : s if s.Effect == "Deny"]).Condition == { Bool = { "aws:SecureTransport" = "false" } }
+    ])
+    error_message = "Both queues must refuse unencrypted connections."
+  }
+
+  assert {
+    condition     = length(jsondecode(aws_sqs_queue_policy.jobs.policy).Statement) == 2 && length(jsondecode(aws_sqs_queue_policy.dead_letters.policy).Statement) == 1
+    error_message = "No extra statement may let someone else use a queue."
+  }
+
+  assert {
+    condition     = aws_sqs_queue.jobs.message_retention_seconds == 7 * 86400 && aws_sqs_queue.dead_letters.message_retention_seconds > aws_sqs_queue.jobs.message_retention_seconds
+    error_message = "C-7: a job must wait as long as its file exists, and the dead-letter queue longer than that."
+  }
+
+  assert {
+    condition     = aws_sqs_queue.jobs.sqs_managed_sse_enabled && aws_sqs_queue.dead_letters.sqs_managed_sse_enabled
+    error_message = "Both queues must be encrypted."
+  }
+
+  assert {
+    condition = jsondecode(aws_sqs_queue_redrive_allow_policy.dead_letters.redrive_allow_policy) == {
+      redrivePermission = "byQueue"
+      sourceQueueArns   = ["arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev"]
+    }
+    error_message = "Only the job queue may use this dead-letter queue."
+  }
+}
+
+run "results" {
+  command = plan
+  module {
+    source = "../../modules/results"
+  }
+
+  assert {
+    condition     = aws_dynamodb_table.results.name == "fp-results-dev" && aws_dynamodb_table.results.hash_key == "upload_id" && aws_dynamodb_table.results.billing_mode == "PAY_PER_REQUEST"
+    error_message = "Section 2 and 4: one item per upload, and no cost while nothing is uploaded."
   }
 }
 
@@ -205,8 +248,8 @@ run "worker" {
   }
 
   assert {
-    condition     = one(aws_lambda_event_source_mapping.jobs.scaling_config).maximum_concurrency == 2 && aws_lambda_event_source_mapping.jobs.function_response_types == toset(["ReportBatchItemFailures"])
-    error_message = "The worker must stay limited to 2 at once and report single failed jobs."
+    condition     = one(aws_lambda_event_source_mapping.jobs.scaling_config).maximum_concurrency == 2 && aws_lambda_event_source_mapping.jobs.batch_size == 1 && aws_lambda_event_source_mapping.jobs.function_response_types == toset(["ReportBatchItemFailures"])
+    error_message = "The worker must stay limited to 2 at once, take one job at a time and report single failed jobs."
   }
 
   assert {

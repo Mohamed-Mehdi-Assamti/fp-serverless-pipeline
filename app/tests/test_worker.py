@@ -7,7 +7,8 @@ import pytest
 from moto import mock_aws
 
 from fp import worker
-from fp.limits import MB
+from fp.file_details import DESCRIBERS
+from fp.limits import DEFAULT_LIMITS, MB
 
 BUCKET = "fp-uploads-111111111111-dev"
 TABLE = "fp-results-dev"
@@ -17,17 +18,18 @@ PDF = b"%PDF-1.7\nbody\n%%EOF\n"
 CSV = b'name,note\nA,"two\nlines"\nB,x\n'
 
 
-@pytest.fixture(autouse=True)
-def aws(monkeypatch):
-    monkeypatch.setenv("RESULTS_TABLE", TABLE)
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-3")
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fake")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake")
-    monkeypatch.delenv("AWS_PROFILE", raising=False)
-    worker.s3_client.cache_clear()
-    worker.results_table.cache_clear()
-    with mock_aws():
-        boto3.client("s3").create_bucket(
+@pytest.fixture(autouse=True, scope="module")
+def aws():
+    """One fake AWS for the whole file: creating clients again for each test is slow on a Windows disk."""
+    with pytest.MonkeyPatch.context() as environment, mock_aws():
+        environment.setenv("RESULTS_TABLE", TABLE)
+        environment.setenv("AWS_DEFAULT_REGION", "eu-west-3")
+        environment.setenv("AWS_ACCESS_KEY_ID", "fake")
+        environment.setenv("AWS_SECRET_ACCESS_KEY", "fake")
+        environment.delenv("AWS_PROFILE", raising=False)
+        worker.s3_client.cache_clear()
+        worker.results_table.cache_clear()
+        worker.s3_client().create_bucket(
             Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": "eu-west-3"}
         )
         boto3.client("dynamodb").create_table(
@@ -40,13 +42,14 @@ def aws(monkeypatch):
 
 
 def upload(name: str, data: bytes, content_type: str) -> None:
-    boto3.client("s3").put_object(Bucket=BUCKET, Key=f"incoming/{name}", Body=data, ContentType=content_type)
+    worker.s3_client().put_object(Bucket=BUCKET, Key=f"incoming/{name}", Body=data, ContentType=content_type)
 
 
-def message(name: str, message_id: str = "m1") -> dict:
-    key = quote_plus(f"incoming/{name}", safe="/")
-    body = {"Records": [{"s3": {"bucket": {"name": BUCKET}, "object": {"key": key}}}]}
-    return {"messageId": message_id, "body": json.dumps(body)}
+def message(*names: str, message_id: str = "m1", at: str = "2026-12-29T10:00:00.000Z") -> dict:
+    """One SQS message with one S3 record per name."""
+    keys = [quote_plus(f"incoming/{name}", safe="/") for name in names]
+    records = [{"eventTime": at, "s3": {"bucket": {"name": BUCKET}, "object": {"key": key}}} for key in keys]
+    return {"messageId": message_id, "body": json.dumps({"Records": records})}
 
 
 def run(*messages) -> list[str]:
@@ -67,6 +70,7 @@ def result(name: str) -> dict | None:
         ("application/pdf", PDF, {"pdf_version": "1.7"}),
         ("text/csv", CSV, {"columns": 2, "rows": 3}),
         ("text/csv", b"\xef\xbb\xbfa;b\n", {"columns": 1, "rows": 1}),
+        pytest.param("text/csv", b"a," + b"x" * 200_000, {"columns": 2, "rows": 1}, id="big cell"),
     ],
 )
 def test_good_file_is_done(content_type, data, details):
@@ -84,16 +88,20 @@ def test_good_file_is_done(content_type, data, details):
     [
         ("image/png", b"<html>not a picture</html>", "not_a_png"),
         ("image/png", PNG[:18], "not_a_png"),
+        ("image/png", PNG[:16] + bytes(8), "not_a_png"),
         ("image/jpeg", PNG, "not_a_jpeg"),
         ("image/jpeg", b"\xff\xd8", "not_a_jpeg"),
+        ("image/jpeg", b"\xff\xd8\xff\xc0\0\x0b\x08" + bytes(5), "not_a_jpeg"),
         ("image/jpeg", b"\xff\xd8" + b"\xff" * 50, "not_a_jpeg"),
         ("application/pdf", b"%PDF-1.7 cut off", "not_a_pdf"),
+        ("application/pdf", b"%PDF-%%EOF", "not_a_pdf"),
+        ("text/csv", b"\xef\xbb\xbf", "not_a_csv"),
         ("text/csv", b"\xff\xfe\x00", "not_a_csv"),
         ("text/csv", b"a,b\0", "not_a_csv"),
         ("text/csv", b'a,"never closed', "not_a_csv"),
         ("text/html", b"<html>", "bad_type"),
         ("text/csv", b"", "empty"),
-        ("text/csv", b"a" * (10 * MB + 1), "too_large"),
+        pytest.param("text/csv", b"a" * (10 * MB + 1), "too_large", id="too large"),
     ],
 )
 def test_bad_file_is_failed_and_retried(content_type, data, reason):
@@ -107,8 +115,15 @@ def test_bad_file_is_failed_and_retried(content_type, data, reason):
 def test_only_the_bad_message_of_a_batch_is_retried():
     upload("good", CSV, "text/csv")
     upload("bad", b"x", "image/png")
-    assert run(message("bad", "m1"), message("good", "m2")) == ["m1"]
+    assert run(message("bad", message_id="m1"), message("good", message_id="m2")) == ["m1"]
     assert result("good")["status"] == "DONE"
+
+
+def test_a_bad_file_does_not_hide_the_next_one_in_the_same_message():
+    upload("first", b"x", "image/png")
+    upload("second", CSV, "text/csv")
+    assert run(message("first", "second")) == ["m1"]
+    assert result("second")["status"] == "DONE"
 
 
 def test_missing_file_is_retried_without_a_result():
@@ -138,3 +153,15 @@ def test_second_delivery_and_a_later_success_overwrite():
     assert run(message("again")) == run(message("again")) == []
     assert result("again")["status"] == "DONE"
     assert "reason" not in result("again")
+
+
+def test_an_older_upload_never_replaces_a_newer_result():
+    upload("race", PNG, "image/png")
+    assert run(message("race", at="2026-12-29T10:00:05.000Z")) == []
+    upload("race", b"x", "image/png")
+    assert run(message("race", at="2026-12-29T10:00:00.000Z")) == ["m1"]
+    assert result("race")["status"] == "DONE"
+
+
+def test_every_allowed_type_has_a_check():
+    assert set(DESCRIBERS) == DEFAULT_LIMITS.allowed_types

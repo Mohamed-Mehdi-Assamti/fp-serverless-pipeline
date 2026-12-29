@@ -1,0 +1,1374 @@
+ROLE: You are the Critic in an Author/Critic review. Review ONLY the material below against the SPEC excerpt. This is round R3.
+Focus: security, IAM least privilege (against the SPEC IAM matrix), cost, failure modes and edge cases, missing tests.
+OUTPUT FORMAT: one block per finding, exactly:
+ID: R3-NN | Severity: critical/high/medium/low | File: path:line
+Claim: ...
+Violates: SPEC section/row, constraint or AC id (or 'none - best practice')
+Verify: a command or test that proves it
+Fix: ...
+Then answer the open questions. Flag any scanner finding you think should be suppressed, with the reason.
+A finding without a Verify step is advisory only. Do not write code beyond the Fix line.
+
+=== SPEC EXCERPT (verbatim) ===
+## 3. IAM matrix
+
+Every row is one principal → actions → exact resources. The Critic checks code against this table.
+A permission that is not in this table is a finding.
+
+| # | Principal | Allowed actions | Resources |
+|---|-----------|-----------------|-----------|
+| 1 | Lambda role `fp-api-<env>` | s3:PutObject (presign only) | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 2 | Lambda role `fp-worker-<env>` | s3:GetObject | `arn:aws:s3:::fp-uploads-<acct>-<env>/incoming/*` |
+| 3 | Lambda role `fp-worker-<env>` | dynamodb:PutItem, dynamodb:GetItem | table `fp-results-<env>` only |
+| 4 | Lambda roles `fp-*-<env>` | logs:CreateLogStream, logs:PutLogEvents | own log group `/aws/lambda/<function>` only |
+| 5 | Lambda role `fp-worker-<env>` | sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes, sqs:ChangeMessageVisibility | queue `fp-jobs-<env>` only |
+| 6 | Lambda role `fp-api-<env>` | dynamodb:GetItem | table `fp-results-<env>` only |
+| 7 | S3 bucket notification | sqs:SendMessage (queue policy, condition aws:SourceArn = upload bucket) | queue `fp-jobs-<env>` |
+| 8 | GitHub OIDC role `fp-gha-plan` | ReadOnlyAccess minus app data (uploads, table items, messages, log lines) + state object read + lock-file write | state bucket; trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:pull_request` |
+| 9 | GitHub OIDC roles `fp-gha-apply-<env>` | create/update/delete of `fp-*-<env>` resources, no app data (see `infra/bootstrap/iam_apply.tf`); execute-api:Invoke on `POST /uploads` for the smoke test | `fp-*-<env>` only (exception: API Gateway routes, integrations, stages and tags are limited by region and path, IAM has no name condition for them); trust: `repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:<env>` |
+| 10 | Any role created by `fp-gha-apply-<env>` | must carry permissions boundary `fp-workload-boundary` and path `/fp-workloads/` | enforced by IAM condition and resource path |
+
+## 4. Cost ceiling
+
+- Dev target: **< 5 USD / month**, ideally 0 inside Free plan credits.
+- AWS Budget created in bootstrap; alerts at 50 % and 100 % of the monthly limit (email).
+- Infracost (or a manual estimate) attached to any PR that adds a billable resource.
+
+## 5. Constraints
+
+- **C-1** No NAT Gateway. Lambda runs outside a VPC unless a later milestone requires it (needs an ADR).
+- **C-2** Every CloudWatch Log Group sets `retention_in_days` between 7 and 14. Never infinite.
+- **C-3** Uploads only via presigned S3 **POST** (not PUT: only a POST policy can enforce a size range),
+  with a file-size cap (`content-length-range`, default 10 MB)
+  and a content-type allowlist (default: `image/png`, `image/jpeg`, `application/pdf`, `text/csv`).
+- **C-4** CloudWatch alarm when DLQ `ApproximateNumberOfMessagesVisible > 0`, notifying SNS email;
+  inspection/redrive runbook at `docs/runbooks/dlq.md`.
+- **C-5** No long-lived AWS access keys anywhere (repo, CI secrets, laptop profiles for CI). CI uses OIDC.
+- **C-6** Terraform remote state in an encrypted, versioned S3 bucket with state locking
+  (S3 native lock file, `use_lockfile = true`). Bootstrap state stays local and git-ignored.
+- **C-7** Upload bucket: all public access blocked, default encryption on, objects under `incoming/`
+  expire after 7 days in dev.
+- **C-8** Everything is reproducible: `terraform destroy` then `terraform apply` restores a working env.
+
+
+=== GIT DIFF (raw: git diff main...HEAD) ===
+diff --git a/SPEC.md b/SPEC.md
+index 2ddebdb..7b67fe3 100644
+--- a/SPEC.md
++++ b/SPEC.md
+@@ -113,4 +113,4 @@ A permission that is not in this table is a finding.
+ 
+ - Q-1 Region: decided 2026-12-23, `eu-west-3` (Paris).
+ - Q-2 M1 front door: decided 2026-12-23, API Gateway HTTP API (see ADR 0004).
+-- Q-3 Processing step for M2: checksum + metadata only, or thumbnails for images?
++- Q-3 Processing step for M2: decided 2026-12-29, check the real file type, then store checksum + metadata. No thumbnails.
+diff --git a/app/src/fp/file_details.py b/app/src/fp/file_details.py
+new file mode 100644
+index 0000000..4edaa36
+--- /dev/null
++++ b/app/src/fp/file_details.py
+@@ -0,0 +1,61 @@
++"""Check that a file really is what its content type claims, and describe it. S3 only checks the label."""
++
++import csv
++import io
++
++
++class RejectedFile(Exception):
++    """The file itself is bad, so trying again cannot help. The message is a short reason code."""
++
++
++def describe(content_type: str, data: bytes) -> dict:
++    """Return a few facts about the file, or raise RejectedFile if the bytes do not match content_type."""
++    return DESCRIBERS[content_type](data)
++
++
++def describe_png(data: bytes) -> dict:
++    if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR" or len(data) < 24:
++        raise RejectedFile("not_a_png")
++    return {"width": int.from_bytes(data[16:20]), "height": int.from_bytes(data[20:24])}
++
++
++def describe_jpeg(data: bytes) -> dict:
++    """Walk the JPEG segments until the one that holds the image size."""
++    position = 2 if data[:2] == b"\xff\xd8" else len(data)
++    while position + 9 <= len(data) and data[position] == 0xFF:
++        marker = data[position + 1]
++        if marker == 0xFF:  # padding before a marker
++            position += 1
++        elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
++            height, width = data[position + 5 : position + 7], data[position + 7 : position + 9]
++            return {"width": int.from_bytes(width), "height": int.from_bytes(height)}
++        else:
++            position += 2 + int.from_bytes(data[position + 2 : position + 4])
++    raise RejectedFile("not_a_jpeg")
++
++
++def describe_pdf(data: bytes) -> dict:
++    if data[:5] != b"%PDF-" or b"%%EOF" not in data[-1024:]:
++        raise RejectedFile("not_a_pdf")
++    return {"pdf_version": data[5:8].decode("ascii", "replace")}
++
++
++def describe_csv(data: bytes) -> dict:
++    """UTF-8 text only. The column count comes from the first row."""
++    try:
++        text = data.decode("utf-8-sig")
++        if "\0" in text:
++            raise RejectedFile("not_a_csv")
++        rows = csv.reader(io.StringIO(text, newline=""), strict=True)
++        columns = len(next(rows, []))
++        return {"columns": columns, "rows": sum(1 for _ in rows) + 1}
++    except (UnicodeDecodeError, csv.Error) as error:
++        raise RejectedFile("not_a_csv") from error
++
++
++DESCRIBERS = {
++    "image/png": describe_png,
++    "image/jpeg": describe_jpeg,
++    "application/pdf": describe_pdf,
++    "text/csv": describe_csv,
++}
+diff --git a/app/src/fp/worker.py b/app/src/fp/worker.py
+new file mode 100644
+index 0000000..73be6b4
+--- /dev/null
++++ b/app/src/fp/worker.py
+@@ -0,0 +1,74 @@
++"""Worker (M2): takes upload jobs from SQS, checks each file, stores the result. SPEC section 3 rows 2-5.
++
++A failed job is reported back to SQS, which retries it and moves it to the dead-letter queue after 3 tries.
++Processing a job twice is safe: the same file always gives the same item.
++"""
++
++import hashlib
++import json
++import os
++from datetime import UTC, datetime
++from functools import cache
++from urllib.parse import unquote_plus
++
++import boto3
++
++from fp.file_details import RejectedFile, describe
++from fp.limits import DEFAULT_LIMITS, check_upload
++
++
++def handler(event, _context):
++    """Lambda entry point. Returns the ids of the messages that SQS must retry."""
++    failed = []
++    for message in event["Records"]:
++        try:
++            process_message(json.loads(message["body"]))
++        except Exception as error:  # one bad job must not stop the others
++            log("job_failed", message_id=message["messageId"], error=f"{type(error).__name__}: {error}")
++            failed.append({"itemIdentifier": message["messageId"]})
++    return {"batchItemFailures": failed}
++
++
++def process_message(notification: dict) -> None:
++    """Handle one S3 notification. S3 also sends a test message without records when it is set up."""
++    if notification.get("Event") == "s3:TestEvent":
++        return
++    for record in notification["Records"]:
++        process_file(record["s3"]["bucket"]["name"], unquote_plus(record["s3"]["object"]["key"]))
++
++
++def process_file(bucket: str, key: str) -> None:
++    """Store DONE with the file's details, or store FAILED with a reason and raise."""
++    upload_id = key.removeprefix(DEFAULT_LIMITS.key_prefix)
++    file = s3_client().get_object(Bucket=bucket, Key=key)
++    size, content_type = file["ContentLength"], file["ContentType"]
++    facts = {"content_type": content_type, "size": size}
++    try:
++        if reason := check_upload(key, size, content_type):
++            raise RejectedFile(reason)
++        data = file["Body"].read()
++        details = describe(content_type, data)
++    except RejectedFile as error:
++        save_result(upload_id, status="FAILED", reason=str(error), **facts)
++        raise
++    save_result(upload_id, status="DONE", sha256=hashlib.sha256(data).hexdigest(), details=details, **facts)
++    log("job_done", upload_id=upload_id, size=size)
++
++
++def save_result(upload_id: str, **fields) -> None:
++    item = {"upload_id": upload_id, "processed_at": datetime.now(UTC).isoformat(timespec="seconds"), **fields}
++    results_table().put_item(Item=item)
++
++
++def log(event: str, **fields) -> None:
++    print(json.dumps({"event": event, **fields}))
++
++
++@cache
++def s3_client():
++    return boto3.client("s3")
++
++
++@cache
++def results_table():
++    return boto3.resource("dynamodb").Table(os.environ["RESULTS_TABLE"])
+diff --git a/app/tests/test_worker.py b/app/tests/test_worker.py
+new file mode 100644
+index 0000000..7bdbe7d
+--- /dev/null
++++ b/app/tests/test_worker.py
+@@ -0,0 +1,140 @@
++import hashlib
++import json
++from urllib.parse import quote_plus
++
++import boto3
++import pytest
++from moto import mock_aws
++
++from fp import worker
++from fp.limits import MB
++
++BUCKET = "fp-uploads-111111111111-dev"
++TABLE = "fp-results-dev"
++PNG = b"\x89PNG\r\n\x1a\n" + b"\0\0\0\rIHDR" + (640).to_bytes(4) + (480).to_bytes(4) + b"\x08\x02\0\0\0"
++JPEG = b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08" + (480).to_bytes(2) + (640).to_bytes(2) + b"\x03"
++PDF = b"%PDF-1.7\nbody\n%%EOF\n"
++CSV = b'name,note\nA,"two\nlines"\nB,x\n'
++
++
++@pytest.fixture(autouse=True)
++def aws(monkeypatch):
++    monkeypatch.setenv("RESULTS_TABLE", TABLE)
++    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-3")
++    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "fake")
++    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "fake")
++    monkeypatch.delenv("AWS_PROFILE", raising=False)
++    worker.s3_client.cache_clear()
++    worker.results_table.cache_clear()
++    with mock_aws():
++        boto3.client("s3").create_bucket(
++            Bucket=BUCKET, CreateBucketConfiguration={"LocationConstraint": "eu-west-3"}
++        )
++        boto3.client("dynamodb").create_table(
++            TableName=TABLE,
++            BillingMode="PAY_PER_REQUEST",
++            KeySchema=[{"AttributeName": "upload_id", "KeyType": "HASH"}],
++            AttributeDefinitions=[{"AttributeName": "upload_id", "AttributeType": "S"}],
++        )
++        yield
++
++
++def upload(name: str, data: bytes, content_type: str) -> None:
++    boto3.client("s3").put_object(Bucket=BUCKET, Key=f"incoming/{name}", Body=data, ContentType=content_type)
++
++
++def message(name: str, message_id: str = "m1") -> dict:
++    key = quote_plus(f"incoming/{name}", safe="/")
++    body = {"Records": [{"s3": {"bucket": {"name": BUCKET}, "object": {"key": key}}}]}
++    return {"messageId": message_id, "body": json.dumps(body)}
++
++
++def run(*messages) -> list[str]:
++    """Run the worker and return the ids of the messages it wants retried."""
++    answer = worker.handler({"Records": list(messages)}, None)
++    return [failure["itemIdentifier"] for failure in answer["batchItemFailures"]]
++
++
++def result(name: str) -> dict | None:
++    return worker.results_table().get_item(Key={"upload_id": name}).get("Item")
++
++
++@pytest.mark.parametrize(
++    ("content_type", "data", "details"),
++    [
++        ("image/png", PNG, {"width": 640, "height": 480}),
++        ("image/jpeg", JPEG, {"width": 640, "height": 480}),
++        ("application/pdf", PDF, {"pdf_version": "1.7"}),
++        ("text/csv", CSV, {"columns": 2, "rows": 3}),
++        ("text/csv", b"\xef\xbb\xbfa;b\n", {"columns": 1, "rows": 1}),
++    ],
++)
++def test_good_file_is_done(content_type, data, details):
++    upload("good", data, content_type)
++    assert run(message("good")) == []
++    item = result("good")
++    assert item["status"] == "DONE"
++    assert item["details"] == details
++    assert item["size"] == len(data)
++    assert item["sha256"] == hashlib.sha256(data).hexdigest()
++
++
++@pytest.mark.parametrize(
++    ("content_type", "data", "reason"),
++    [
++        ("image/png", b"<html>not a picture</html>", "not_a_png"),
++        ("image/png", PNG[:18], "not_a_png"),
++        ("image/jpeg", PNG, "not_a_jpeg"),
++        ("image/jpeg", b"\xff\xd8", "not_a_jpeg"),
++        ("image/jpeg", b"\xff\xd8" + b"\xff" * 50, "not_a_jpeg"),
++        ("application/pdf", b"%PDF-1.7 cut off", "not_a_pdf"),
++        ("text/csv", b"\xff\xfe\x00", "not_a_csv"),
++        ("text/csv", b"a,b\0", "not_a_csv"),
++        ("text/csv", b'a,"never closed', "not_a_csv"),
++        ("text/html", b"<html>", "bad_type"),
++        ("text/csv", b"", "empty"),
++        ("text/csv", b"a" * (10 * MB + 1), "too_large"),
++    ],
++)
++def test_bad_file_is_failed_and_retried(content_type, data, reason):
++    upload("bad", data, content_type)
++    assert run(message("bad")) == ["m1"]
++    item = result("bad")
++    assert (item["status"], item["reason"]) == ("FAILED", reason)
++    assert "sha256" not in item
++
++
++def test_only_the_bad_message_of_a_batch_is_retried():
++    upload("good", CSV, "text/csv")
++    upload("bad", b"x", "image/png")
++    assert run(message("bad", "m1"), message("good", "m2")) == ["m1"]
++    assert result("good")["status"] == "DONE"
++
++
++def test_missing_file_is_retried_without_a_result():
++    assert run(message("gone")) == ["m1"]
++    assert result("gone") is None
++
++
++def test_unreadable_message_is_retried():
++    assert run({"messageId": "m1", "body": "not json"}) == ["m1"]
++    assert run({"messageId": "m2", "body": "{}"}) == ["m2"]
++
++
++def test_s3_test_message_is_ignored():
++    assert run({"messageId": "m1", "body": json.dumps({"Event": "s3:TestEvent", "Bucket": BUCKET})}) == []
++
++
++def test_key_is_decoded():
++    upload("my file+é.csv", CSV, "text/csv")
++    assert run(message("my file+é.csv")) == []
++    assert result("my file+é.csv")["status"] == "DONE"
++
++
++def test_second_delivery_and_a_later_success_overwrite():
++    upload("again", b"x", "image/png")
++    run(message("again"))
++    upload("again", PNG, "image/png")
++    assert run(message("again")) == run(message("again")) == []
++    assert result("again")["status"] == "DONE"
++    assert "reason" not in result("again")
+diff --git a/docs/adr/0003-checkov-suppressions.md b/docs/adr/0003-checkov-suppressions.md
+index 132f4fb..bcf0c85 100644
+--- a/docs/adr/0003-checkov-suppressions.md
++++ b/docs/adr/0003-checkov-suppressions.md
+@@ -12,7 +12,8 @@ Never skip IAM wildcard checks (CKV_AWS_289/290/355), log retention (CKV_AWS_66)
+ 
+ Added in M1 (2026-12-29, proposed): CKV_AWS_117 (SPEC C-1), CKV_AWS_272, CKV_AWS_50 (X-Ray is M4).
+ Single-resource skips sit next to the code they cover, so later resources are still checked: CKV_AWS_21, CKV_AWS_76,
+-CKV_AWS_115, CKV_AWS_116, CKV_AWS_173, and CKV2_AWS_62 (moved out of the global list after review R2).
++CKV_AWS_115, CKV_AWS_116, CKV_AWS_173, and CKV2_AWS_62 on both buckets (moved out of the global list after review R2).
++M2 adds CKV_AWS_28 and CKV_AWS_119 on the results table.
+ 
+ ## Consequences
+ Every new skip needs a line in `.checkov.yaml` with its reason and an update to this ADR.
+diff --git a/docs/threat-model.md b/docs/threat-model.md
+index 8d17115..a029e89 100644
+--- a/docs/threat-model.md
++++ b/docs/threat-model.md
+@@ -13,4 +13,5 @@ Owner fills this in during M1; the Critic attacks it for missing threats each mi
+ | T7 | Billing | DoS-by-cost: upload flood. A presigned POST can be reused until it expires, and the API throttle does not see that | only signed callers get a link, valid 5 minutes; throttle (1 request/s, burst 5), size cap, 7-day expiry (C-7). Budget alerts warn but do not stop spending | `scripts/smoke_upload.py`, budget email test |
+ | T8 | HTTP API | Spoofing: anonymous callers | IAM authorization on the route: requests must be signed with AWS credentials of this account | `scripts/smoke_upload.py` |
+ | T9 | HTTP API | Repudiation: no access logs, so refused or throttled requests are only visible as metric counts, without caller IP | accepted for dev: access logs need account-wide log-delivery permissions for CI | none |
+-| T10 | Uploaded file | Tampering: content does not match the declared type (S3 checks the label, not the bytes) | bucket is private; the M2 worker must check the real content | M2 |
++| T10 | Uploaded file | Tampering: content does not match the declared type (S3 checks the label, not the bytes) | the worker checks the real bytes and marks the upload FAILED (`fp.file_details`). It reads headers only, so a valid header with bad content after it still passes. Files are never executed or served | `app/tests/test_worker.py`, `scripts/check_pipeline.py` |
++| T11 | Results table, logs | Information disclosure: file content leaks | only size, fingerprint and basic facts are stored, never content | `app/tests/test_worker.py` |
+diff --git a/handoff/TURN.md b/handoff/TURN.md
+index 35ffa60..9d826da 100644
+--- a/handoff/TURN.md
++++ b/handoff/TURN.md
+@@ -2,11 +2,11 @@
+ 
+ | Field | Value |
+ |---|---|
+-| Milestone | M1 — upload bucket + presign API |
+-| Round | R2 done, fixes in |
++| Milestone | M2 — queue, worker, results table |
++| Round | R3, waiting for review |
+ | Author | Claude |
+ | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
+-| Status | M1 live in dev since 2026-12-29: AC-3 and AC-4 proven by the 9 smoke checks (Actions run 52582944290). Next: M2 |
++| Status | M1 live in dev (AC-3, AC-4). M2 code written, not deployed. AC-6 is split: dead-letter queue in M2, its alarm in M3 |
+ | Last round | R2 — M1 upload API, 10 findings, see handoff/R2/review-R2.md |
+ 
+ ## Round procedure
+diff --git a/handoff/questions.txt b/handoff/questions.txt
+index 9dcce13..bac298e 100644
+--- a/handoff/questions.txt
++++ b/handoff/questions.txt
+@@ -1,5 +1,5 @@
+-Can the fp-gha-apply-<env> role create, change or delete an API that is not named fp-*-<env>?
+-Can a caller of POST /uploads write outside incoming/, exceed 10 MB, or use a content type outside the allowlist?
+-Which permission needed by terraform apply or destroy for infra/envs/dev is missing from infra/bootstrap/iam_apply.tf?
+-What is the worst-case cost of an anonymous flood at the configured throttle, and is it acceptable for a dev account on the Free plan?
+-Are any of the new checkov skips hiding a real problem?
++Can a message that is not from our upload bucket reach the job queue?
++Can a job be lost, or stay stuck without reaching the dead-letter queue after 3 tries?
++Is it safe if SQS delivers the same job twice or out of order?
++Can an uploaded file crash the worker, exhaust its memory or time, or make it run very long?
++Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sqs Create/Delete/Get/SetQueueAttributes/tag, dynamodb Create/Delete/Describe/Update/tag, lambda event source mapping Create/Get/Update/Delete/tag, s3:PutBucket*, s3:GetBucket*.
+diff --git a/infra/envs/dev/main.tf b/infra/envs/dev/main.tf
+index 2a3b533..f3af2a5 100644
+--- a/infra/envs/dev/main.tf
++++ b/infra/envs/dev/main.tf
+@@ -1,5 +1,4 @@
+ # Dev environment composition. Modules are added milestone by milestone (SPEC section 7):
+-#   M2: module "queue" (SQS + DLQ) + module "worker" + module "results"
+ #   M3: module "alerts" (DLQ alarm, SNS)
+ 
+ data "aws_caller_identity" "current" {}
+@@ -9,6 +8,8 @@ locals {
+ 
+   # Created by infra/bootstrap. CI may only create roles that carry it (SPEC section 3 row 10).
+   boundary_arn = "arn:aws:iam::${local.account_id}:policy/${var.project}-workload-boundary"
++
++  worker_timeout_seconds = 10
+ }
+ 
+ module "storage" {
+@@ -30,3 +31,34 @@ module "api" {
+   permissions_boundary_arn = local.boundary_arn
+   log_retention_days       = var.log_retention_days
+ }
++
++module "queue" {
++  source                     = "../../modules/queue"
++  project                    = var.project
++  env                        = var.env
++  account_id                 = local.account_id
++  upload_bucket              = module.storage.bucket_name
++  visibility_timeout_seconds = 6 * local.worker_timeout_seconds
++}
++
++module "results" {
++  source  = "../../modules/results"
++  project = var.project
++  env     = var.env
++}
++
++module "worker" {
++  source                   = "../../modules/worker"
++  project                  = var.project
++  env                      = var.env
++  region                   = var.region
++  account_id               = local.account_id
++  source_dir               = "${path.root}/../../../app/src"
++  upload_bucket            = module.storage.bucket_name
++  jobs_queue_arn           = module.queue.jobs_queue_arn
++  jobs_queue_name          = module.queue.jobs_queue_name
++  results_table            = module.results.table_name
++  permissions_boundary_arn = local.boundary_arn
++  log_retention_days       = var.log_retention_days
++  timeout_seconds          = local.worker_timeout_seconds
++}
+diff --git a/infra/envs/dev/tests/dev.tftest.hcl b/infra/envs/dev/tests/dev.tftest.hcl
+index 6fd7d5d..1236306 100644
+--- a/infra/envs/dev/tests/dev.tftest.hcl
++++ b/infra/envs/dev/tests/dev.tftest.hcl
+@@ -123,6 +123,98 @@ run "api" {
+   }
+ }
+ 
++run "queue" {
++  command = plan
++  module {
++    source = "../../modules/queue"
++  }
++  override_resource {
++    target          = aws_sqs_queue.jobs
++    override_during = plan
++    values          = { arn = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev", url = "https://sqs/jobs" }
++  }
++  override_resource {
++    target          = aws_sqs_queue.dead_letters
++    override_during = plan
++    values          = { arn = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dlq-dev", url = "https://sqs/dlq" }
++  }
++  variables {
++    account_id                 = "111111111111"
++    upload_bucket              = "fp-uploads-111111111111-dev"
++    visibility_timeout_seconds = 60
++  }
++
++  assert {
++    condition = jsondecode(aws_sqs_queue.jobs.redrive_policy) == {
++      deadLetterTargetArn = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dlq-dev"
++      maxReceiveCount     = 3
++    }
++    error_message = "AC-6: a job goes to the dead-letter queue after 3 tries."
++  }
++
++  assert {
++    condition = jsondecode(aws_sqs_queue_policy.jobs.policy).Statement == [{
++      Sid       = "OnlyOurUploadBucket"
++      Effect    = "Allow"
++      Principal = { Service = "s3.amazonaws.com" }
++      Action    = "sqs:SendMessage"
++      Resource  = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev"
++      Condition = {
++        ArnEquals    = { "aws:SourceArn" = "arn:aws:s3:::fp-uploads-111111111111-dev" }
++        StringEquals = { "aws:SourceAccount" = "111111111111" }
++      }
++    }]
++    error_message = "Section 3 row 7: only our upload bucket may send jobs."
++  }
++
++  assert {
++    condition     = one(aws_s3_bucket_notification.uploads.queue).filter_prefix == "incoming/"
++    error_message = "Only files under incoming/ may become jobs."
++  }
++}
++
++run "worker" {
++  command = plan
++  module {
++    source = "../../modules/worker"
++  }
++  variables {
++    account_id               = "111111111111"
++    source_dir               = "../../../app/src"
++    upload_bucket            = "fp-uploads-111111111111-dev"
++    jobs_queue_arn           = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev"
++    jobs_queue_name          = "fp-jobs-dev"
++    results_table            = "fp-results-dev"
++    permissions_boundary_arn = "arn:aws:iam::111111111111:policy/fp-workload-boundary"
++    timeout_seconds          = 10
++  }
++
++  assert {
++    condition = jsondecode(aws_iam_role_policy.worker.policy).Statement == [
++      { Sid = "ReadUploads", Effect = "Allow", Action = "s3:GetObject", Resource = "arn:aws:s3:::fp-uploads-111111111111-dev/incoming/*" },
++      { Sid = "SaveResults", Effect = "Allow", Action = "dynamodb:PutItem", Resource = "arn:aws:dynamodb:eu-west-3:111111111111:table/fp-results-dev" },
++      { Sid = "TakeJobs", Effect = "Allow", Action = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"], Resource = "arn:aws:sqs:eu-west-3:111111111111:fp-jobs-dev" },
++      { Sid = "WriteOwnLogs", Effect = "Allow", Action = ["logs:CreateLogStream", "logs:PutLogEvents"], Resource = "arn:aws:logs:eu-west-3:111111111111:log-group:/aws/lambda/fp-worker-dev:*" },
++    ]
++    error_message = "Section 3 rows 2 to 5: fp-worker may only read uploads, save results, take jobs and write its logs."
++  }
++
++  assert {
++    condition     = aws_iam_role.worker.permissions_boundary == var.permissions_boundary_arn && aws_iam_role.worker.path == "/fp-workloads/"
++    error_message = "Section 3 row 10: the role needs the workload boundary and path."
++  }
++
++  assert {
++    condition     = one(aws_lambda_event_source_mapping.jobs.scaling_config).maximum_concurrency == 2 && aws_lambda_event_source_mapping.jobs.function_response_types == toset(["ReportBatchItemFailures"])
++    error_message = "The worker must stay limited to 2 at once and report single failed jobs."
++  }
++
++  assert {
++    condition     = length(aws_lambda_function.worker.vpc_config) == 0 && aws_cloudwatch_log_group.worker.retention_in_days == 14
++    error_message = "C-1 and C-2: no VPC, and log retention must follow log_retention_days."
++  }
++}
++
+ run "whole_environment" {
+   command = plan
+ 
+diff --git a/infra/modules/queue/main.tf b/infra/modules/queue/main.tf
+new file mode 100644
+index 0000000..2bbb1f1
+--- /dev/null
++++ b/infra/modules/queue/main.tf
+@@ -0,0 +1,56 @@
++# Upload bucket -> job queue -> (after 3 failed tries) dead-letter queue. SPEC section 2, section 3 row 7.
++resource "aws_sqs_queue" "dead_letters" {
++  name                      = "${var.project}-jobs-dlq-${var.env}"
++  message_retention_seconds = 1209600 # 14 days, the maximum: time to look at a failure
++  sqs_managed_sse_enabled   = true
++}
++
++resource "aws_sqs_queue" "jobs" {
++  name                       = "${var.project}-jobs-${var.env}"
++  message_retention_seconds  = 345600 # 4 days
++  visibility_timeout_seconds = var.visibility_timeout_seconds
++  sqs_managed_sse_enabled    = true
++
++  redrive_policy = jsonencode({
++    deadLetterTargetArn = aws_sqs_queue.dead_letters.arn
++    maxReceiveCount     = 3
++  })
++}
++
++resource "aws_sqs_queue_redrive_allow_policy" "dead_letters" {
++  queue_url = aws_sqs_queue.dead_letters.url
++  redrive_allow_policy = jsonencode({
++    redrivePermission = "byQueue"
++    sourceQueueArns   = [aws_sqs_queue.jobs.arn]
++  })
++}
++
++resource "aws_sqs_queue_policy" "jobs" {
++  queue_url = aws_sqs_queue.jobs.url
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Sid       = "OnlyOurUploadBucket"
++      Effect    = "Allow"
++      Principal = { Service = "s3.amazonaws.com" }
++      Action    = "sqs:SendMessage"
++      Resource  = aws_sqs_queue.jobs.arn
++      Condition = {
++        ArnEquals    = { "aws:SourceArn" = "arn:aws:s3:::${var.upload_bucket}" }
++        StringEquals = { "aws:SourceAccount" = var.account_id }
++      }
++    }]
++  })
++}
++
++resource "aws_s3_bucket_notification" "uploads" {
++  bucket = var.upload_bucket
++
++  queue {
++    queue_arn     = aws_sqs_queue.jobs.arn
++    events        = ["s3:ObjectCreated:*"]
++    filter_prefix = "incoming/"
++  }
++
++  depends_on = [aws_sqs_queue_policy.jobs] # S3 sends a test message when this is created
++}
+diff --git a/infra/modules/queue/outputs.tf b/infra/modules/queue/outputs.tf
+new file mode 100644
+index 0000000..299c9c0
+--- /dev/null
++++ b/infra/modules/queue/outputs.tf
+@@ -0,0 +1,7 @@
++output "jobs_queue_arn" {
++  value = aws_sqs_queue.jobs.arn
++}
++
++output "jobs_queue_name" {
++  value = aws_sqs_queue.jobs.name
++}
+diff --git a/infra/modules/queue/variables.tf b/infra/modules/queue/variables.tf
+new file mode 100644
+index 0000000..31ea298
+--- /dev/null
++++ b/infra/modules/queue/variables.tf
+@@ -0,0 +1,21 @@
++variable "project" {
++  type = string
++}
++
++variable "env" {
++  type = string
++}
++
++variable "account_id" {
++  type = string
++}
++
++variable "upload_bucket" {
++  description = "Name of the bucket whose new files become jobs."
++  type        = string
++}
++
++variable "visibility_timeout_seconds" {
++  description = "How long a job stays hidden while a worker has it. AWS advises at least 6 times the worker timeout."
++  type        = number
++}
+diff --git a/infra/modules/queue/versions.tf b/infra/modules/queue/versions.tf
+new file mode 100644
+index 0000000..691becc
+--- /dev/null
++++ b/infra/modules/queue/versions.tf
+@@ -0,0 +1,10 @@
++terraform {
++  required_version = ">= 1.10.0"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "~> 6.0"
++    }
++  }
++}
+diff --git a/infra/modules/results/main.tf b/infra/modules/results/main.tf
+new file mode 100644
+index 0000000..22ce6a2
+--- /dev/null
++++ b/infra/modules/results/main.tf
+@@ -0,0 +1,13 @@
++# One item per upload: status, size, fingerprint and details (SPEC section 2).
++resource "aws_dynamodb_table" "results" {
++  #checkov:skip=CKV_AWS_28:Results can be rebuilt by processing the file again. Point-in-time recovery costs extra.
++  #checkov:skip=CKV_AWS_119:Encrypted with the AWS-owned key. A customer key costs money and SPEC does not ask for one.
++  name         = "${var.project}-results-${var.env}"
++  billing_mode = "PAY_PER_REQUEST"
++  hash_key     = "upload_id"
++
++  attribute {
++    name = "upload_id"
++    type = "S"
++  }
++}
+diff --git a/infra/modules/results/outputs.tf b/infra/modules/results/outputs.tf
+new file mode 100644
+index 0000000..8663f77
+--- /dev/null
++++ b/infra/modules/results/outputs.tf
+@@ -0,0 +1,3 @@
++output "table_name" {
++  value = aws_dynamodb_table.results.name
++}
+diff --git a/infra/modules/results/variables.tf b/infra/modules/results/variables.tf
+new file mode 100644
+index 0000000..a9a4003
+--- /dev/null
++++ b/infra/modules/results/variables.tf
+@@ -0,0 +1,7 @@
++variable "project" {
++  type = string
++}
++
++variable "env" {
++  type = string
++}
+diff --git a/infra/modules/results/versions.tf b/infra/modules/results/versions.tf
+new file mode 100644
+index 0000000..691becc
+--- /dev/null
++++ b/infra/modules/results/versions.tf
+@@ -0,0 +1,10 @@
++terraform {
++  required_version = ">= 1.10.0"
++
++  required_providers {
++    aws = {
++      source  = "hashicorp/aws"
++      version = "~> 6.0"
++    }
++  }
++}
+diff --git a/infra/modules/storage/main.tf b/infra/modules/storage/main.tf
+index 967667f..a2e4462 100644
+--- a/infra/modules/storage/main.tf
++++ b/infra/modules/storage/main.tf
+@@ -1,6 +1,6 @@
+ # Upload bucket (SPEC C-7, AC-3). Files arrive only through presigned POSTs and expire after 7 days.
+ resource "aws_s3_bucket" "uploads" {
+-  #checkov:skip=CKV2_AWS_62:Notifications to the job queue arrive in M2. Remove this line then.
++  #checkov:skip=CKV2_AWS_62:False alarm: the notification is set in modules/queue, checkov does not link the two.
+   #checkov:skip=CKV_AWS_21:Versioning would keep hidden copies of short-lived uploads past the 7-day expiry (SPEC C-7).
+   bucket        = "${var.project}-uploads-${var.account_id}-${var.env}"
+   force_destroy = var.force_destroy
+diff --git a/infra/modules/worker/main.tf b/infra/modules/worker/main.tf
+new file mode 100644
+index 0000000..f36e27d
+--- /dev/null
++++ b/infra/modules/worker/main.tf
+@@ -0,0 +1,99 @@
++# Job queue -> Lambda "fp-worker" -> results table (SPEC section 2).
++locals {
++  name = "${var.project}-worker-${var.env}"
++}
++
++data "archive_file" "code" {
++  type             = "zip"
++  source_dir       = var.source_dir
++  output_path      = "${path.root}/.terraform/${local.name}.zip"
++  output_file_mode = "0644" # same zip on every machine, so the plan shows no fake code change
++  excludes         = ["**/__pycache__/**"]
++}
++
++resource "aws_cloudwatch_log_group" "worker" {
++  name              = "/aws/lambda/${local.name}"
++  retention_in_days = var.log_retention_days
++}
++
++# ---------- role: SPEC section 3 rows 2 to 5, nothing else ----------
++resource "aws_iam_role" "worker" {
++  name                 = local.name
++  path                 = "/${var.project}-workloads/"
++  permissions_boundary = var.permissions_boundary_arn
++  assume_role_policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [{
++      Effect    = "Allow"
++      Principal = { Service = "lambda.amazonaws.com" }
++      Action    = "sts:AssumeRole"
++    }]
++  })
++}
++
++resource "aws_iam_role_policy" "worker" {
++  name = "process-uploads"
++  role = aws_iam_role.worker.id
++  policy = jsonencode({
++    Version = "2012-10-17"
++    Statement = [
++      {
++        Sid      = "ReadUploads"
++        Effect   = "Allow"
++        Action   = "s3:GetObject"
++        Resource = "arn:aws:s3:::${var.upload_bucket}/incoming/*"
++      },
++      {
++        Sid      = "SaveResults"
++        Effect   = "Allow"
++        Action   = "dynamodb:PutItem"
++        Resource = "arn:aws:dynamodb:${var.region}:${var.account_id}:table/${var.results_table}"
++      },
++      {
++        Sid      = "TakeJobs"
++        Effect   = "Allow"
++        Action   = ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility"]
++        Resource = "arn:aws:sqs:${var.region}:${var.account_id}:${var.jobs_queue_name}"
++      },
++      {
++        Sid      = "WriteOwnLogs"
++        Effect   = "Allow"
++        Action   = ["logs:CreateLogStream", "logs:PutLogEvents"]
++        Resource = "arn:aws:logs:${var.region}:${var.account_id}:log-group:/aws/lambda/${local.name}:*"
++      }
++    ]
++  })
++}
++
++resource "aws_lambda_function" "worker" {
++  #checkov:skip=CKV_AWS_115:New accounts have too little quota to reserve any. maximum_concurrency below limits load.
++  #checkov:skip=CKV_AWS_116:Failed jobs go to the dead-letter queue of the job queue. This setting only covers async calls.
++  #checkov:skip=CKV_AWS_173:The only variable is a table name, no secret.
++  function_name    = local.name
++  role             = aws_iam_role.worker.arn
++  runtime          = "python3.12"
++  architectures    = ["arm64"]
++  handler          = "fp.worker.handler"
++  filename         = data.archive_file.code.output_path
++  source_code_hash = data.archive_file.code.output_base64sha256
++  memory_size      = 1024 # also buys CPU: the slowest 10 MB file must finish well inside the timeout
++  timeout          = var.timeout_seconds
++
++  environment {
++    variables = { RESULTS_TABLE = var.results_table }
++  }
++
++  depends_on = [aws_cloudwatch_log_group.worker, aws_iam_role_policy.worker]
++}
++
++resource "aws_lambda_event_source_mapping" "jobs" {
++  event_source_arn        = var.jobs_queue_arn
++  function_name           = aws_lambda_function.worker.arn
++  batch_size              = 1 # one 10 MB file at a time, so one bad file never delays others
++  function_response_types = ["ReportBatchItemFailures"]
++
++  # Cost guard: at most 2 workers at once (the minimum AWS allows here). The rest waits in the queue.
++  scaling_config {
++    maximum_concurrency = 2
++  }
++}
+diff --git a/infra/modules/worker/outputs.tf b/infra/modules/worker/outputs.tf
+new file mode 100644
+index 0000000..75d0bc9
+--- /dev/null
++++ b/infra/modules/worker/outputs.tf
+@@ -0,0 +1,3 @@
++output "function_name" {
++  value = aws_lambda_function.worker.function_name
++}
+diff --git a/infra/modules/worker/variables.tf b/infra/modules/worker/variables.tf
+new file mode 100644
+index 0000000..02952a4
+--- /dev/null
++++ b/infra/modules/worker/variables.tf
+@@ -0,0 +1,50 @@
++variable "project" {
++  type = string
++}
++
++variable "env" {
++  type = string
++}
++
++variable "region" {
++  type = string
++}
++
++variable "account_id" {
++  type = string
++}
++
++variable "source_dir" {
++  description = "Folder that becomes the Lambda zip (app/src)."
++  type        = string
++}
++
++variable "upload_bucket" {
++  type = string
++}
++
++variable "jobs_queue_arn" {
++  type = string
++}
++
++variable "jobs_queue_name" {
++  type = string
++}
++
++variable "results_table" {
++  type = string
++}
++
++variable "permissions_boundary_arn" {
++  description = "Required on every role CI creates (SPEC section 3 row 10)."
++  type        = string
++}
++
++variable "log_retention_days" {
++  description = "SPEC C-2."
++  type        = number
++}
++
++variable "timeout_seconds" {
++  type = number
++}
+diff --git a/infra/modules/worker/versions.tf b/infra/modules/worker/versions.tf
+new file mode 100644
+index 0000000..6ca83f7
+--- /dev/null
++++ b/infra/modules/worker/versions.tf
+@@ -0,0 +1,14 @@
++terraform {
++  required_version = ">= 1.10.0"
++
++  required_providers {
++    archive = {
++      source  = "hashicorp/archive"
++      version = "~> 2.8"
++    }
++    aws = {
++      source  = "hashicorp/aws"
++      version = "~> 6.0"
++    }
++  }
++}
+diff --git a/scripts/check_pipeline.py b/scripts/check_pipeline.py
+new file mode 100644
+index 0000000..0f957f0
+--- /dev/null
++++ b/scripts/check_pipeline.py
+@@ -0,0 +1,68 @@
++"""Live check of SPEC AC-5 and AC-6 in dev: a good file gets a DONE result within 30 seconds,
++a disguised file gets a FAILED result and lands in the dead-letter queue.
++
++Usage: python scripts/check_pipeline.py
++Run it from the owner's laptop: it reads results and queues, which CI may not do. Takes about 3 minutes.
++"""
++
++import sys
++import time
++import uuid
++
++import boto3
++
++ENV = "dev"
++
++
++def wait_for(find, seconds: int):
++    """Call find() every 2 seconds until it returns something. Return (answer or None, seconds waited)."""
++    start = time.monotonic()
++    while not (answer := find()) and time.monotonic() - start < seconds:
++        time.sleep(2)
++    return answer, round(time.monotonic() - start)
++
++
++def main() -> int:
++    account = boto3.client("sts").get_caller_identity()["Account"]
++    s3, sqs = boto3.client("s3"), boto3.client("sqs")
++    table = boto3.resource("dynamodb").Table(f"fp-results-{ENV}")
++    dead_letters = sqs.get_queue_url(QueueName=f"fp-jobs-dlq-{ENV}")["QueueUrl"]
++
++    def upload(data: bytes, content_type: str) -> str:
++        upload_id = str(uuid.uuid4())
++        key = f"incoming/{upload_id}"
++        s3.put_object(Bucket=f"fp-uploads-{account}-{ENV}", Key=key, Body=data, ContentType=content_type)
++        return upload_id
++
++    def find_result(upload_id: str) -> dict | None:
++        return table.get_item(Key={"upload_id": upload_id}).get("Item")
++
++    def take_dead_letter(upload_id: str) -> bool:
++        """Find our own test message and delete it. Other messages stay in the queue."""
++        answer = sqs.receive_message(QueueUrl=dead_letters, MaxNumberOfMessages=10, VisibilityTimeout=5)
++        for message in answer.get("Messages", []):
++            if upload_id in message["Body"]:
++                sqs.delete_message(QueueUrl=dead_letters, ReceiptHandle=message["ReceiptHandle"])
++                return True
++        return False
++
++    good = upload(b"name,amount\nA,1\nB,2\n", "text/csv")
++    item, seconds = wait_for(lambda: find_result(good), 30)
++    good_ok = bool(item) and item["status"] == "DONE"
++    print(f"{'PASS' if good_ok else 'FAIL'}  AC-5 good file is DONE after {seconds}s: {item}")
++
++    bad = upload(b"this is not a picture", "image/png")
++    item, seconds = wait_for(lambda: find_result(bad), 30)
++    bad_ok = bool(item) and item["status"] == "FAILED" and item["reason"] == "not_a_png"
++    print(f"{'PASS' if bad_ok else 'FAIL'}  disguised file is FAILED after {seconds}s: {item}")
++
++    print("Waiting for 3 tries, up to 5 minutes...")
++    found, seconds = wait_for(lambda: take_dead_letter(bad), 300)
++    print(
++        f"{'PASS' if found else 'FAIL'}  AC-6 disguised file reached the dead-letter queue after {seconds}s"
++    )
++    return 0 if good_ok and bad_ok and found else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+
+=== TERRAFORM PLAN (raw) ===
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+  ~ update in-place
+
+Terraform will perform the following actions:
+
+  # module.api.aws_lambda_function.api will be updated in-place
+  ~ resource "aws_lambda_function" "api" {
+        id                             = "fp-api-dev"
+      ~ last_modified                  = "2026-12-29T18:13:48.943+0000" -> (known after apply)
+      ~ source_code_hash               = "JBg1G1gZOQEUPsi4sAZVSqBguVJkGA5evWCmtQ0BrcA=" -> "F1yGSgAUzan0qObM2DbumdNTjncXpBWhXmm0jX3C2mI="
+        tags                           = {}
+        # (30 unchanged attributes hidden)
+
+        # (4 unchanged blocks hidden)
+    }
+
+  # module.queue.aws_s3_bucket_notification.uploads will be created
+  + resource "aws_s3_bucket_notification" "uploads" {
+      + bucket      = "fp-uploads-291197650346-dev"
+      + eventbridge = false
+      + id          = (known after apply)
+      + region      = "eu-west-3"
+
+      + queue {
+          + events        = [
+              + "s3:ObjectCreated:*",
+            ]
+          + filter_prefix = "incoming/"
+          + id            = (known after apply)
+          + queue_arn     = (known after apply)
+        }
+    }
+
+  # module.queue.aws_sqs_queue.dead_letters will be created
+  + resource "aws_sqs_queue" "dead_letters" {
+      + arn                               = (known after apply)
+      + content_based_deduplication       = false
+      + deduplication_scope               = (known after apply)
+      + delay_seconds                     = 0
+      + fifo_queue                        = false
+      + fifo_throughput_limit             = (known after apply)
+      + id                                = (known after apply)
+      + kms_data_key_reuse_period_seconds = 0
+      + max_message_size                  = 262144
+      + message_retention_seconds         = 1209600
+      + name                              = "fp-jobs-dlq-dev"
+      + name_prefix                       = (known after apply)
+      + policy                            = (known after apply)
+      + receive_wait_time_seconds         = 0
+      + redrive_allow_policy              = (known after apply)
+      + redrive_policy                    = (known after apply)
+      + region                            = "eu-west-3"
+      + sqs_managed_sse_enabled           = true
+      + tags_all                          = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + url                               = (known after apply)
+      + visibility_timeout_seconds        = 30
+    }
+
+  # module.queue.aws_sqs_queue.jobs will be created
+  + resource "aws_sqs_queue" "jobs" {
+      + arn                               = (known after apply)
+      + content_based_deduplication       = false
+      + deduplication_scope               = (known after apply)
+      + delay_seconds                     = 0
+      + fifo_queue                        = false
+      + fifo_throughput_limit             = (known after apply)
+      + id                                = (known after apply)
+      + kms_data_key_reuse_period_seconds = 0
+      + max_message_size                  = 262144
+      + message_retention_seconds         = 345600
+      + name                              = "fp-jobs-dev"
+      + name_prefix                       = (known after apply)
+      + policy                            = (known after apply)
+      + receive_wait_time_seconds         = 0
+      + redrive_allow_policy              = (known after apply)
+      + redrive_policy                    = (known after apply)
+      + region                            = "eu-west-3"
+      + sqs_managed_sse_enabled           = true
+      + tags_all                          = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + url                               = (known after apply)
+      + visibility_timeout_seconds        = 60
+    }
+
+  # module.queue.aws_sqs_queue_policy.jobs will be created
+  + resource "aws_sqs_queue_policy" "jobs" {
+      + id        = (known after apply)
+      + policy    = (known after apply)
+      + queue_url = (known after apply)
+      + region    = "eu-west-3"
+    }
+
+  # module.queue.aws_sqs_queue_redrive_allow_policy.dead_letters will be created
+  + resource "aws_sqs_queue_redrive_allow_policy" "dead_letters" {
+      + id                   = (known after apply)
+      + queue_url            = (known after apply)
+      + redrive_allow_policy = (known after apply)
+      + region               = "eu-west-3"
+    }
+
+  # module.results.aws_dynamodb_table.results will be created
+  + resource "aws_dynamodb_table" "results" {
+      + arn              = (known after apply)
+      + billing_mode     = "PAY_PER_REQUEST"
+      + hash_key         = "upload_id"
+      + id               = (known after apply)
+      + name             = "fp-results-dev"
+      + read_capacity    = (known after apply)
+      + region           = "eu-west-3"
+      + stream_arn       = (known after apply)
+      + stream_label     = (known after apply)
+      + stream_view_type = (known after apply)
+      + tags_all         = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + write_capacity   = (known after apply)
+
+      + attribute {
+          + name = "upload_id"
+          + type = "S"
+        }
+
+      + global_secondary_index (known after apply)
+
+      + global_table_witness (known after apply)
+
+      + point_in_time_recovery (known after apply)
+
+      + server_side_encryption (known after apply)
+
+      + ttl (known after apply)
+
+      + warm_throughput (known after apply)
+    }
+
+  # module.worker.aws_cloudwatch_log_group.worker will be created
+  + resource "aws_cloudwatch_log_group" "worker" {
+      + arn                         = (known after apply)
+      + deletion_protection_enabled = (known after apply)
+      + id                          = (known after apply)
+      + log_group_class             = (known after apply)
+      + name                        = "/aws/lambda/fp-worker-dev"
+      + name_prefix                 = (known after apply)
+      + region                      = "eu-west-3"
+      + retention_in_days           = 14
+      + skip_destroy                = false
+      + tags_all                    = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+    }
+
+  # module.worker.aws_iam_role.worker will be created
+  + resource "aws_iam_role" "worker" {
+      + arn                   = (known after apply)
+      + assume_role_policy    = jsonencode(
+            {
+              + Statement = [
+                  + {
+                      + Action    = "sts:AssumeRole"
+                      + Effect    = "Allow"
+                      + Principal = {
+                          + Service = "lambda.amazonaws.com"
+                        }
+                    },
+                ]
+              + Version   = "2012-10-17"
+            }
+        )
+      + create_date           = (known after apply)
+      + force_detach_policies = false
+      + id                    = (known after apply)
+      + managed_policy_arns   = (known after apply)
+      + max_session_duration  = 3600
+      + name                  = "fp-worker-dev"
+      + name_prefix           = (known after apply)
+      + path                  = "/fp-workloads/"
+      + permissions_boundary  = "arn:aws:iam::291197650346:policy/fp-workload-boundary"
+      + tags_all              = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + unique_id             = (known after apply)
+
+      + inline_policy (known after apply)
+    }
+
+  # module.worker.aws_iam_role_policy.worker will be created
+  + resource "aws_iam_role_policy" "worker" {
+      + id          = (known after apply)
+      + name        = "process-uploads"
+      + name_prefix = (known after apply)
+      + policy      = jsonencode(
+            {
+              + Statement = [
+                  + {
+                      + Action   = "s3:GetObject"
+                      + Effect   = "Allow"
+                      + Resource = "arn:aws:s3:::fp-uploads-291197650346-dev/incoming/*"
+                      + Sid      = "ReadUploads"
+                    },
+                  + {
+                      + Action   = "dynamodb:PutItem"
+                      + Effect   = "Allow"
+                      + Resource = "arn:aws:dynamodb:eu-west-3:291197650346:table/fp-results-dev"
+                      + Sid      = "SaveResults"
+                    },
+                  + {
+                      + Action   = [
+                          + "sqs:ReceiveMessage",
+                          + "sqs:DeleteMessage",
+                          + "sqs:GetQueueAttributes",
+                          + "sqs:ChangeMessageVisibility",
+                        ]
+                      + Effect   = "Allow"
+                      + Resource = "arn:aws:sqs:eu-west-3:291197650346:fp-jobs-dev"
+                      + Sid      = "TakeJobs"
+                    },
+                  + {
+                      + Action   = [
+                          + "logs:CreateLogStream",
+                          + "logs:PutLogEvents",
+                        ]
+                      + Effect   = "Allow"
+                      + Resource = "arn:aws:logs:eu-west-3:291197650346:log-group:/aws/lambda/fp-worker-dev:*"
+                      + Sid      = "WriteOwnLogs"
+                    },
+                ]
+              + Version   = "2012-10-17"
+            }
+        )
+      + role        = (known after apply)
+    }
+
+  # module.worker.aws_lambda_event_source_mapping.jobs will be created
+  + resource "aws_lambda_event_source_mapping" "jobs" {
+      + arn                           = (known after apply)
+      + batch_size                    = 1
+      + enabled                       = true
+      + event_source_arn              = (known after apply)
+      + function_arn                  = (known after apply)
+      + function_name                 = (known after apply)
+      + function_response_types       = [
+          + "ReportBatchItemFailures",
+        ]
+      + id                            = (known after apply)
+      + last_modified                 = (known after apply)
+      + last_processing_result        = (known after apply)
+      + maximum_record_age_in_seconds = (known after apply)
+      + maximum_retry_attempts        = (known after apply)
+      + parallelization_factor        = (known after apply)
+      + region                        = "eu-west-3"
+      + state                         = (known after apply)
+      + state_transition_reason       = (known after apply)
+      + tags_all                      = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + uuid                          = (known after apply)
+
+      + amazon_managed_kafka_event_source_config (known after apply)
+
+      + scaling_config {
+          + maximum_concurrency = 2
+        }
+
+      + self_managed_kafka_event_source_config (known after apply)
+    }
+
+  # module.worker.aws_lambda_function.worker will be created
+  + resource "aws_lambda_function" "worker" {
+      + architectures                  = [
+          + "arm64",
+        ]
+      + arn                            = (known after apply)
+      + code_sha256                    = (known after apply)
+      + filename                       = "./.terraform/fp-worker-dev.zip"
+      + function_name                  = "fp-worker-dev"
+      + handler                        = "fp.worker.handler"
+      + id                             = (known after apply)
+      + invoke_arn                     = (known after apply)
+      + last_modified                  = (known after apply)
+      + memory_size                    = 1024
+      + package_type                   = "Zip"
+      + publish                        = false
+      + qualified_arn                  = (known after apply)
+      + qualified_invoke_arn           = (known after apply)
+      + region                         = "eu-west-3"
+      + reserved_concurrent_executions = -1
+      + response_streaming_invoke_arn  = (known after apply)
+      + role                           = (known after apply)
+      + runtime                        = "python3.12"
+      + signing_job_arn                = (known after apply)
+      + signing_profile_version_arn    = (known after apply)
+      + skip_destroy                   = false
+      + source_code_hash               = "F1yGSgAUzan0qObM2DbumdNTjncXpBWhXmm0jX3C2mI="
+      + source_code_size               = (known after apply)
+      + tags_all                       = {
+          + "env"        = "dev"
+          + "managed_by" = "terraform"
+          + "project"    = "fp"
+        }
+      + timeout                        = 10
+      + version                        = (known after apply)
+
+      + environment {
+          + variables = {
+              + "RESULTS_TABLE" = "fp-results-dev"
+            }
+        }
+
+      + ephemeral_storage (known after apply)
+
+      + logging_config (known after apply)
+
+      + tracing_config (known after apply)
+    }
+
+Plan: 11 to add, 1 to change, 0 to destroy.
+
+=== SCANNER OUTPUT (raw: checkov --config-file .checkov.yaml) ===
+terraform scan results:
+
+Passed checks: 122, Failed checks: 0, Skipped checks: 12
+
+
+
+=== OPEN QUESTIONS ===
+1. Can a message that is not from our upload bucket reach the job queue?
+2. Can a job be lost, or stay stuck without reaching the dead-letter queue after 3 tries?
+3. Is it safe if SQS delivers the same job twice or out of order?
+4. Can an uploaded file crash the worker, exhaust its memory or time, or make it run very long?
+5. Which permission needed by terraform apply for the new resources is missing? infra/bootstrap/iam_apply.tf already has these actions on fp-*-<env>: sqs Create/Delete/Get/SetQueueAttributes/tag, dynamodb Create/Delete/Describe/Update/tag, lambda event source mapping Create/Get/Update/Delete/tag, s3:PutBucket*, s3:GetBucket*.

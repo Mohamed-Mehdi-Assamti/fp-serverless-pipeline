@@ -2,6 +2,12 @@
 
 import csv
 import io
+import re
+
+from fp.limits import DEFAULT_LIMITS
+
+# Python's own cap is 128 KB per cell, which would refuse some valid files.
+csv.field_size_limit(DEFAULT_LIMITS.max_bytes)
 
 
 class RejectedFile(Exception):
@@ -16,7 +22,7 @@ def describe(content_type: str, data: bytes) -> dict:
 def describe_png(data: bytes) -> dict:
     if data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR" or len(data) < 24:
         raise RejectedFile("not_a_png")
-    return {"width": int.from_bytes(data[16:20]), "height": int.from_bytes(data[20:24])}
+    return image_size(data[16:20], data[20:24], "not_a_png")
 
 
 def describe_jpeg(data: bytes) -> dict:
@@ -28,23 +34,31 @@ def describe_jpeg(data: bytes) -> dict:
             position += 1
         elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
             height, width = data[position + 5 : position + 7], data[position + 7 : position + 9]
-            return {"width": int.from_bytes(width), "height": int.from_bytes(height)}
+            return image_size(width, height, "not_a_jpeg")
         else:
             position += 2 + int.from_bytes(data[position + 2 : position + 4])
     raise RejectedFile("not_a_jpeg")
 
 
+def image_size(width: bytes, height: bytes, reason: str) -> dict:
+    size = {"width": int.from_bytes(width), "height": int.from_bytes(height)}
+    if 0 in size.values():
+        raise RejectedFile(reason)
+    return size
+
+
 def describe_pdf(data: bytes) -> dict:
-    if data[:5] != b"%PDF-" or b"%%EOF" not in data[-1024:]:
+    header = re.match(rb"%PDF-(\d\.\d)", data)
+    if not header or b"%%EOF" not in data[-1024:]:
         raise RejectedFile("not_a_pdf")
-    return {"pdf_version": data[5:8].decode("ascii", "replace")}
+    return {"pdf_version": header[1].decode()}
 
 
 def describe_csv(data: bytes) -> dict:
     """UTF-8 text only. The column count comes from the first row."""
     try:
         text = data.decode("utf-8-sig")
-        if "\0" in text:
+        if not text or "\0" in text:  # a file with only a byte order mark decodes to nothing
             raise RejectedFile("not_a_csv")
         rows = csv.reader(io.StringIO(text, newline=""), strict=True)
         columns = len(next(rows, []))

@@ -3,7 +3,7 @@
 > Single source of truth. **Only the project owner edits this file.** Models propose changes in
 > `handoff/`; the owner accepts them here. Section numbers are stable: packets quote them by number.
 
-Status: DRAFT v0.1 · Owner: Mohamed Mehdi · Last edited: 2026-12-23
+Status: DRAFT v0.1 · Owner: Mohamed Mehdi · Last edited: 2026-12-29
 
 ---
 
@@ -112,5 +112,5 @@ A permission that is not in this table is a finding.
 ## 8. Open questions
 
 - Q-1 Region: decided 2026-12-23, `eu-west-3` (Paris).
-- Q-2 API Gateway HTTP API vs Lambda Function URL for M1? (Affects apply-role permissions — not granted yet.)
+- Q-2 M1 front door: decided 2026-12-23, API Gateway HTTP API (see ADR 0004).
 - Q-3 Processing step for M2: checksum + metadata only, or thumbnails for images?

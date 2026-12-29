@@ -23,6 +23,7 @@ validate:
 	terraform -chdir=infra/bootstrap init -backend=false -input=false >/dev/null && terraform -chdir=infra/bootstrap validate
 	terraform -chdir=infra/bootstrap test
 	terraform -chdir=$(TF_DIR) init -backend=false -input=false >/dev/null && terraform -chdir=$(TF_DIR) validate
+	terraform -chdir=$(TF_DIR) test
 
 plan:
 	terraform -chdir=$(TF_DIR) init -input=false -backend-config=backend.hcl

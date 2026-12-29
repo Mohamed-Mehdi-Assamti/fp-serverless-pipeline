@@ -2,11 +2,11 @@
 
 | Field | Value |
 |---|---|
-| Milestone | M0 — bootstrap |
-| Round | R1 done, decisions recorded |
+| Milestone | M1 — upload bucket + presign API |
+| Round | R2, waiting for review |
 | Author | Claude |
 | Critic | Gemini (fresh chat each round, via built-in browser or manual paste) |
-| Status | infra/bootstrap applied 2026-12-23 (16 resources). Next: AC-8, a PR that shows a plan through the OIDC role |
+| Status | M0 done (AC-8 shown on PR 1). M1 code written, nothing deployed yet |
 | Last round | R1 — infra/bootstrap, 14 findings, see handoff/R1/review-R1.md |
 
 ## Round procedure

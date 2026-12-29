@@ -127,6 +127,16 @@ run "apply_role" {
   }
 
   assert {
+    condition = alltrue([
+      for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement :
+      length(setintersection(toset(flatten([s.Resource])), toset(["arn:aws:apigateway:*::/apis", "arn:aws:apigateway:*::/apis/*"]))) == 0 ||
+      try(values(s.Condition.StringLike)[0], "") == "fp-*-dev"
+      if s.Effect == "Allow" && flatten([try(s.Action, [])]) != ["apigateway:GET"]
+    ])
+    error_message = "Row 9: CI may create, change or delete only APIs named fp-*-<env>."
+  }
+
+  assert {
     condition = length([
       for s in jsondecode(data.aws_iam_policy_document.apply["dev"].json).Statement : s
       if s.Effect == "Deny" && s.Sid == "ProtectCiRolesAndBoundary" && contains(s.Resource, "arn:aws:iam::111111111111:role/fp-gha-*") && contains(s.Resource, "arn:aws:iam::111111111111:policy/fp-workload-boundary")

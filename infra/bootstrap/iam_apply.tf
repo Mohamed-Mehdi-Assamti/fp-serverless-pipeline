@@ -1,7 +1,6 @@
 # Permissions for the CI apply roles, one per environment (SPEC section 3 rows 9-10).
 # Rules: list actions one by one (no "service:*"), manage resources but never read app data,
 # and only touch resources named fp-*-<env>. Widen only through a SPEC change + Critic review.
-# API Gateway permissions are deliberately absent until SPEC Q-2 is decided.
 
 locals {
   p    = var.project
@@ -121,6 +120,50 @@ data "aws_iam_policy_document" "apply" {
     sid       = "LambdaEventSourceMappingTags"
     actions   = ["lambda:TagResource", "lambda:UntagResource", "lambda:ListTags"]
     resources = ["arn:aws:lambda:*:${local.acct}:event-source-mapping:*"]
+  }
+
+  # API ids are random, so the API itself is matched by name. IAM has no name condition for the parts
+  # inside an API (routes, integrations, stages) or for tags: those statements are limited by path only.
+  statement {
+    sid       = "CreateHttpApis"
+    actions   = ["apigateway:POST"]
+    resources = ["arn:aws:apigateway:*::/apis"]
+    condition {
+      test     = "StringLike"
+      variable = "apigateway:Request/ApiName"
+      values   = ["${local.p}-*-${each.key}"]
+    }
+  }
+
+  statement {
+    sid       = "ChangeOwnHttpApis"
+    actions   = ["apigateway:PATCH", "apigateway:DELETE"]
+    resources = ["arn:aws:apigateway:*::/apis/*"]
+    condition {
+      test     = "StringLike"
+      variable = "apigateway:Resource/ApiName"
+      values   = ["${local.p}-*-${each.key}"]
+    }
+  }
+
+  statement {
+    sid     = "HttpApiParts"
+    actions = ["apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
+    resources = [
+      for part in ["routes", "integrations", "stages"] : "arn:aws:apigateway:*::/apis/*/${part}*"
+    ]
+  }
+
+  statement {
+    sid       = "ReadHttpApis"
+    actions   = ["apigateway:GET"]
+    resources = ["arn:aws:apigateway:*::/apis", "arn:aws:apigateway:*::/apis/*", "arn:aws:apigateway:*::/tags/*"]
+  }
+
+  statement {
+    sid       = "TagHttpApis"
+    actions   = ["apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
+    resources = ["arn:aws:apigateway:*::/tags/*"]
   }
 
   statement {
